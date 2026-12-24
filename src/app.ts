@@ -1,0 +1,589 @@
+import { Hono, type Context, type MiddlewareHandler } from "hono";
+import { z } from "zod";
+import type { SqlExecutor } from "./db/init.js";
+import type { SlateDb } from "./db/schema.js";
+import {
+  AuthService,
+  LoginRateLimiter,
+  buildClearSessionCookie,
+  buildSessionCookie,
+  isHttpsRequest,
+  type AuthResult,
+} from "./core/auth.js";
+import {
+  parseCsvParam,
+  parseEnumCsv,
+  parseQuadrantsCsv,
+} from "./core/logic.js";
+import { SlateError, SlateService } from "./core/service.js";
+import {
+  BUCKETS,
+  CreateNoteSchema,
+  CreateProjectSchema,
+  CreateTaskSchema,
+  CreateViewSchema,
+  ImportSnapshotSchema,
+  PRIORITIES,
+  TASK_TYPES,
+  URGENCIES,
+  UpdateSettingsSchema,
+  UpdateTaskSchema,
+  type ArchivedMode,
+  type TaskFilter,
+} from "./core/types.js";
+import { handleMcpPost } from "./mcp.js";
+
+export interface RuntimeContext {
+  db: SlateDb;
+  executor: SqlExecutor;
+  ensureReady: () => Promise<void>;
+  token?: string;
+  authDisabled?: boolean;
+  allowedOrigins?: string[];
+  trustProxy?: boolean;
+  pbkdf2Iterations?: number;
+  passwordPepper?: string;
+  runtime: "cloudflare-workers" | "node";
+}
+
+export function parseAllowedOrigins(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+export type AppEnv<E extends object> = {
+  Bindings: E;
+  Variables: {
+    auth?: AuthResult;
+  };
+};
+
+export type RuntimeResolver<E extends object> = (
+  c: Context<AppEnv<E>>,
+) => RuntimeContext;
+
+const SetupSchema = z.object({
+  username: z.string().trim().min(1).max(64),
+  password: z.string().min(6).max(256),
+});
+
+const LoginSchema = z.object({
+  username: z.string().trim().min(1),
+  password: z.string().min(1),
+});
+
+const ChangePasswordSchema = z.object({
+  currentPassword: z.string().min(1),
+  newPassword: z.string().min(6).max(256),
+});
+
+const CreateApiKeySchema = z.object({
+  name: z.string().trim().min(1).max(80),
+});
+
+const PUBLIC_API_PATHS = new Set([
+  "/api/health",
+  "/api/auth/status",
+  "/api/auth/setup",
+  "/api/auth/login",
+]);
+
+function parseBoolParam(value: string | undefined): boolean {
+  if (!value) return false;
+  const lower = value.trim().toLowerCase();
+  return lower === "true" || lower === "1";
+}
+
+function parseArchivedMode(value: string | undefined): ArchivedMode {
+  if (value === "only") {
+    return "only";
+  }
+  if (value === "include" || value === "all") {
+    return "include";
+  }
+  return "exclude";
+}
+
+function parseMultiCsvParam(values: string[] | undefined): string[] | undefined {
+  if (!values || values.length === 0) return undefined;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const v of values) {
+    for (const part of v.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+    }
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseTagQuery(c: Context): string[] | undefined {
+  const combined = [
+    ...(c.req.queries("tag") ?? []),
+    ...(c.req.queries("tags") ?? []),
+  ];
+  return parseMultiCsvParam(combined);
+}
+
+function parseTaskFilterFromQuery(c: Context): TaskFilter {
+  return {
+    projectId: parseCsvParam(c.req.query("projectId")),
+    bucket: parseEnumCsv(c.req.query("bucket"), BUCKETS),
+    tags: parseTagQuery(c),
+    type: parseEnumCsv(c.req.query("type"), TASK_TYPES),
+    quadrant: parseQuadrantsCsv(c.req.query("quadrant")),
+    priority: parseEnumCsv(c.req.query("priority"), PRIORITIES),
+    urgency: parseEnumCsv(c.req.query("urgency"), URGENCIES),
+    epic: parseCsvParam(c.req.query("epic")),
+    unblockedOnly: parseBoolParam(c.req.query("unblockedOnly")),
+    archived: parseArchivedMode(c.req.query("archived")),
+    updatedSince: c.req.query("updatedSince") || undefined,
+    q: c.req.query("q") || undefined,
+  };
+}
+
+function extractClientIp(c: Context, trustProxy: boolean): string | null {
+  if (trustProxy) {
+    const cfIp = c.req.header("cf-connecting-ip")?.trim();
+    if (cfIp) return cfIp;
+    const forwardedFor = c.req.header("x-forwarded-for");
+    if (forwardedFor) {
+      const first = forwardedFor.split(",")[0]?.trim();
+      if (first) return first;
+    }
+    const realIp = c.req.header("x-real-ip")?.trim();
+    if (realIp) return realIp;
+  }
+  const envObj = c.env as
+    | { incoming?: { socket?: { remoteAddress?: string } } }
+    | undefined;
+  const socketIp = envObj?.incoming?.socket?.remoteAddress?.trim();
+  return socketIp || null;
+}
+
+function requireSession<E extends object>(c: Context<AppEnv<E>>): AuthResult {
+  const auth = c.get("auth");
+  if (!auth?.authenticated) {
+    throw new SlateError("Unauthorized", 401);
+  }
+  if (!auth.authDisabled && auth.authMethod !== "session") {
+    throw new SlateError("Session authentication required", 403);
+  }
+  return auth;
+}
+
+function createStrictCors<E extends object>(
+  resolveRuntime: RuntimeResolver<E>,
+  opts: { allowMethods: readonly string[]; allowHeaders: readonly string[] },
+): MiddlewareHandler<AppEnv<E>> {
+  const methodsHeader = opts.allowMethods.join(", ");
+  const headersHeader = opts.allowHeaders.join(", ");
+
+  return async (c, next) => {
+    const origin = c.req.header("Origin")?.trim() ?? "";
+    const rt = resolveRuntime(c);
+    const allowed =
+      origin.length > 0 && Boolean(rt.allowedOrigins?.includes(origin));
+
+    if (c.req.method === "OPTIONS") {
+      const headers = new Headers();
+      headers.append("Vary", "Origin");
+      if (allowed) {
+        headers.set("Access-Control-Allow-Origin", origin);
+        headers.set("Access-Control-Allow-Credentials", "true");
+        headers.set("Access-Control-Allow-Methods", methodsHeader);
+        headers.set("Access-Control-Allow-Headers", headersHeader);
+        headers.set("Access-Control-Max-Age", "600");
+      }
+      return new Response(null, { status: 204, headers });
+    }
+
+    await next();
+
+    c.header("Vary", "Origin", { append: true });
+    if (allowed) {
+      c.header("Access-Control-Allow-Origin", origin);
+      c.header("Access-Control-Allow-Credentials", "true");
+    }
+  };
+}
+
+async function readJsonBody(c: Context): Promise<unknown> {
+  try {
+    return await c.req.json();
+  } catch {
+    throw new SlateError("Invalid JSON body", 400);
+  }
+}
+
+export function createApp<E extends object = Record<string, unknown>>(
+  resolveRuntime: RuntimeResolver<E>,
+): Hono<AppEnv<E>> {
+  const app = new Hono<AppEnv<E>>();
+  const loginRateLimiter = new LoginRateLimiter();
+
+  app.use(
+    "/api/*",
+    createStrictCors(resolveRuntime, {
+      allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+      allowHeaders: ["Content-Type", "Authorization"],
+    }),
+  );
+
+  app.use(
+    "/mcp",
+    createStrictCors(resolveRuntime, {
+      allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
+      allowHeaders: [
+        "Content-Type",
+        "Authorization",
+        "Mcp-Session-Id",
+        "MCP-Protocol-Version",
+      ],
+    }),
+  );
+
+  app.onError((err, c) => {
+    if (err instanceof SlateError) {
+      return c.json(
+        { error: err.message },
+        err.status as 400 | 401 | 403 | 404 | 409 | 429 | 500,
+      );
+    }
+    if (err instanceof z.ZodError) {
+      return c.json(
+        {
+          error: "Validation failed",
+          issues: err.issues,
+        },
+        400,
+      );
+    }
+    console.error("[well-laid-plans] unhandled error:", err);
+    return c.json({ error: "Internal Server Error" }, 500);
+  });
+
+  const getService = (c: Context<AppEnv<E>>) => {
+    const rt = resolveRuntime(c);
+    return new SlateService(rt.db, rt.executor);
+  };
+
+  const getAuthService = (c: Context<AppEnv<E>>) => {
+    const rt = resolveRuntime(c);
+    return new AuthService(rt.db, {
+      iterations: rt.pbkdf2Iterations,
+      pepper: rt.passwordPepper,
+    });
+  };
+
+  // Public routes
+  app.get("/api/health", (c) => {
+    const rt = resolveRuntime(c);
+    return c.json({ ok: true, runtime: rt.runtime });
+  });
+
+  app.get("/api/auth/status", async (c) => {
+    const rt = resolveRuntime(c);
+    await rt.ensureReady();
+    const authService = getAuthService(c);
+    const authDisabled = Boolean(rt.authDisabled);
+    const hasUsers = await authService.hasUsers();
+    const result = await authService.authenticate(
+      c.req.header("Authorization"),
+      c.req.header("Cookie"),
+      { envToken: rt.token, authDisabled },
+    );
+
+    return c.json({
+      setupRequired: !authDisabled && !hasUsers,
+      authenticated: result.authenticated,
+      authDisabled,
+      ...(result.username ? { username: result.username } : {}),
+      ...(result.authMethod ? { authMethod: result.authMethod } : {}),
+    });
+  });
+
+  app.post("/api/auth/setup", async (c) => {
+    const rt = resolveRuntime(c);
+    await rt.ensureReady();
+    const body = SetupSchema.parse(await readJsonBody(c));
+    const authService = getAuthService(c);
+    const { username, sessionToken } = await authService.setupInitialUser(
+      body.username,
+      body.password,
+    );
+    c.header(
+      "Set-Cookie",
+      buildSessionCookie(
+        sessionToken,
+        isHttpsRequest(c.req.raw, Boolean(rt.trustProxy)),
+      ),
+    );
+    return c.json({ ok: true, username });
+  });
+
+  app.post("/api/auth/login", async (c) => {
+    const rt = resolveRuntime(c);
+    await rt.ensureReady();
+    const body = LoginSchema.parse(await readJsonBody(c));
+    const trustProxy = Boolean(rt.trustProxy);
+    const userKey = `user:${body.username.trim().toLowerCase()}`;
+    const clientIp = extractClientIp(c, trustProxy);
+    const rateKeys = clientIp ? [userKey, `ip:${clientIp}`] : [userKey];
+
+    if (loginRateLimiter.isBlocked(rateKeys)) {
+      c.header("Retry-After", "900");
+      return c.json(
+        { error: "Too many failed login attempts. Please try again later." },
+        429,
+      );
+    }
+
+    const authService = getAuthService(c);
+    try {
+      const { username, sessionToken } = await authService.login(
+        body.username,
+        body.password,
+      );
+      loginRateLimiter.clear(userKey);
+      c.header(
+        "Set-Cookie",
+        buildSessionCookie(sessionToken, isHttpsRequest(c.req.raw, trustProxy)),
+      );
+      return c.json({ ok: true, username });
+    } catch (err) {
+      if (err instanceof SlateError && err.status === 401) {
+        loginRateLimiter.recordFailure(rateKeys);
+      }
+      throw err;
+    }
+  });
+
+  // Auth middleware for all protected /api/* routes
+  app.use("/api/*", async (c, next) => {
+    if (PUBLIC_API_PATHS.has(c.req.path)) {
+      return next();
+    }
+    const rt = resolveRuntime(c);
+    await rt.ensureReady();
+    const authService = getAuthService(c);
+    const result = await authService.authenticate(
+      c.req.header("Authorization"),
+      c.req.header("Cookie"),
+      { envToken: rt.token, authDisabled: Boolean(rt.authDisabled) },
+    );
+    if (!result.authenticated) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    c.set("auth", result);
+    return next();
+  });
+
+  // Auth middleware for /mcp
+  app.use("/mcp", async (c, next) => {
+    const rt = resolveRuntime(c);
+    await rt.ensureReady();
+    const authService = getAuthService(c);
+    const result = await authService.authenticate(
+      c.req.header("Authorization"),
+      c.req.header("Cookie"),
+      { envToken: rt.token, authDisabled: Boolean(rt.authDisabled) },
+    );
+    if (!result.authenticated) {
+      return c.json({ error: "Unauthorized" }, 401);
+    }
+    c.set("auth", result);
+    return next();
+  });
+
+  // Protected Auth & API Key routes
+  app.post("/api/auth/logout", async (c) => {
+    const rt = resolveRuntime(c);
+    await getAuthService(c).logoutByCookie(c.req.header("Cookie"));
+    c.header(
+      "Set-Cookie",
+      buildClearSessionCookie(isHttpsRequest(c.req.raw, Boolean(rt.trustProxy))),
+    );
+    return c.json({ ok: true });
+  });
+
+  app.post("/api/auth/password", async (c) => {
+    const auth = requireSession(c);
+    const body = ChangePasswordSchema.parse(await readJsonBody(c));
+    if (!auth.userId) {
+      throw new SlateError("Password change requires a logged-in user session", 403);
+    }
+    await getAuthService(c).changePassword(
+      auth.userId,
+      body.currentPassword,
+      body.newPassword,
+      auth.sessionTokenHash,
+    );
+    return c.json({ ok: true });
+  });
+
+  app.get("/api/keys", async (c) => {
+    requireSession(c);
+    const keys = await getAuthService(c).listApiKeys();
+    return c.json({ keys });
+  });
+
+  app.post("/api/keys", async (c) => {
+    requireSession(c);
+    const body = CreateApiKeySchema.parse(await readJsonBody(c));
+    const created = await getAuthService(c).createApiKey(body.name);
+    return c.json(created, 201);
+  });
+
+  app.delete("/api/keys/:id", async (c) => {
+    requireSession(c);
+    await getAuthService(c).deleteApiKey(c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  // Projects
+  app.get("/api/projects", async (c) => {
+    const projects = await getService(c).listProjects();
+    return c.json({ projects });
+  });
+
+  app.post("/api/projects", async (c) => {
+    const body = CreateProjectSchema.parse(await readJsonBody(c));
+    const project = await getService(c).createProject(body);
+    return c.json({ project }, 201);
+  });
+
+  app.delete("/api/projects/:id", async (c) => {
+    requireSession(c);
+    await getService(c).deleteProject(c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  // Tasks
+  app.get("/api/tasks", async (c) => {
+    const filter = parseTaskFilterFromQuery(c);
+    const compact = parseBoolParam(c.req.query("compact"));
+    const result = compact
+      ? await getService(c).listTasks(filter, { compact: true })
+      : await getService(c).listTasks(filter, { compact: false });
+    return c.json(result);
+  });
+
+  app.get("/api/tasks/:code", async (c) => {
+    const found = await getService(c).getTask(c.req.param("code"));
+    if (!found) {
+      throw new SlateError(`Task '${c.req.param("code")}' not found`, 404);
+    }
+    return c.json(found);
+  });
+
+  app.post("/api/tasks", async (c) => {
+    const body = CreateTaskSchema.parse(await readJsonBody(c));
+    const task = await getService(c).createTask(body);
+    return c.json({ task }, 201);
+  });
+
+  app.patch("/api/tasks/:code", async (c) => {
+    const body = UpdateTaskSchema.parse(await readJsonBody(c));
+    const task = await getService(c).updateTask(c.req.param("code"), body);
+    return c.json({ task });
+  });
+
+  app.delete("/api/tasks/:code", async (c) => {
+    await getService(c).deleteTask(c.req.param("code"));
+    return c.json({ ok: true });
+  });
+
+  // Task notes
+  app.post("/api/tasks/:code/notes", async (c) => {
+    const body = CreateNoteSchema.parse(await readJsonBody(c));
+    const note = await getService(c).addNote(c.req.param("code"), body.content);
+    return c.json({ note }, 201);
+  });
+
+  app.delete("/api/tasks/:code/notes/:noteId", async (c) => {
+    await getService(c).deleteNote(c.req.param("code"), c.req.param("noteId"));
+    return c.json({ ok: true });
+  });
+
+  // Digest
+  app.get("/api/digest", async (c) => {
+    const filter: TaskFilter = {
+      projectId: parseCsvParam(c.req.query("projectId")),
+      tags: parseTagQuery(c),
+      type: parseEnumCsv(c.req.query("type"), TASK_TYPES),
+      epic: parseCsvParam(c.req.query("epic")),
+      q: c.req.query("q") || undefined,
+    };
+    const digest = await getService(c).getDigest(filter);
+    return c.json({ digest });
+  });
+
+  // Saved Views
+  app.get("/api/views", async (c) => {
+    const views = await getService(c).listViews();
+    return c.json({ views });
+  });
+
+  app.post("/api/views", async (c) => {
+    const body = CreateViewSchema.parse(await readJsonBody(c));
+    const view = await getService(c).createView(body);
+    return c.json({ view }, 201);
+  });
+
+  app.delete("/api/views/:id", async (c) => {
+    await getService(c).deleteView(c.req.param("id"));
+    return c.json({ ok: true });
+  });
+
+  // Settings
+  app.get("/api/settings", async (c) => {
+    const settings = await getService(c).getSettings();
+    return c.json({ settings });
+  });
+
+  app.patch("/api/settings", async (c) => {
+    requireSession(c);
+    const body = UpdateSettingsSchema.parse(await readJsonBody(c));
+    const settings = await getService(c).updateSettings(body);
+    return c.json({ settings });
+  });
+
+  // Export / Import
+  app.get("/api/export", async (c) => {
+    requireSession(c);
+    const snapshot = await getService(c).exportSnapshot();
+    return c.json(snapshot);
+  });
+
+  app.post("/api/import", async (c) => {
+    requireSession(c);
+    const body = ImportSnapshotSchema.parse(await readJsonBody(c));
+    const counts = await getService(c).importSnapshot(body);
+    return c.json({ ok: true, counts });
+  });
+
+  // Streamable HTTP MCP
+  app.post("/mcp", async (c) => {
+    return handleMcpPost(c.req.raw, getService(c));
+  });
+
+  app.get("/mcp", (c) => {
+    return c.json(
+      { error: "Method Not Allowed. Send JSON-RPC 2.0 requests via POST /mcp." },
+      405,
+    );
+  });
+
+  app.delete("/mcp", () => {
+    return new Response(null, { status: 204 });
+  });
+
+  return app;
+}

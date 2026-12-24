@@ -1,0 +1,16 @@
+node_modules
+web/node_modules
+dist
+web/dist
+data
+.git
+.gitignore
+.wrangler
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.log
+coverage
+.DS_Store

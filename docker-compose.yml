@@ -1,0 +1,40 @@
+services:
+  well-laid-plans:
+    build: .
+    container_name: well-laid-plans
+    restart: unless-stopped
+    ports:
+      - "${WLP_PORT:-18609}:18609"
+    environment:
+      PORT: "18609"
+      DATABASE_URL: "file:/data/well-laid-plans.db"
+      # Optional fallback Bearer token for scripts and MCP clients (restricted from admin/session-only routes)
+      WLP_TOKEN: "${WLP_TOKEN:-}"
+      # Optional initial admin seed on first boot (empty users table)
+      # WLP_USERNAME: "admin"
+      # WLP_PASSWORD: "change-me-strong-password"
+      # Optional comma-separated CORS allowlist (by default cross-origin credentials are disabled)
+      # WLP_ALLOWED_ORIGINS: "https://plans.example.com"
+      # Set to "1" only when running behind a trusted reverse proxy that sets X-Forwarded-Proto/For
+      # WLP_TRUST_PROXY: "1"
+      # Set to "0" to skip initial demo data seeding on a fresh database
+      # WLP_SEED_DEMO: "0"
+      # Optional PBKDF2 tuning (clamped to 10000-100000, default 50000) and server-side HMAC pepper
+      # WLP_PBKDF2_ITERATIONS: "50000"
+      # WLP_PASSWORD_PEPPER: "replace-with-random-secret"
+      # Set to "1" ONLY for trusted local-only use without login
+      # WLP_AUTH_DISABLED: "0"
+    volumes:
+      - ./data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:18609/api/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

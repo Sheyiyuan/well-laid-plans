@@ -1,0 +1,9 @@
+node_modules
+dist
+data
+.wrangler
+.dev.vars
+*.db
+*.db-shm
+*.db-wal
+.DS_Store

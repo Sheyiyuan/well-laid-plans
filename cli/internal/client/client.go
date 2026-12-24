@@ -1,0 +1,311 @@
+package client
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"well-laid-plans/cli/internal/output"
+)
+
+// Domain types mirroring Well-Laid Plans REST API contracts.
+
+type HealthStatus struct {
+	OK      bool   `json:"ok"`
+	Runtime string `json:"runtime"`
+}
+
+type AuthStatus struct {
+	SetupRequired bool   `json:"setupRequired"`
+	Authenticated bool   `json:"authenticated"`
+	AuthDisabled  bool   `json:"authDisabled"`
+	Username      string `json:"username,omitempty"`
+	AuthMethod    string `json:"authMethod,omitempty"`
+}
+
+type Project struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Prefix          string `json:"prefix"`
+	Color           string `json:"color"`
+	NextSeq         int    `json:"nextSeq"`
+	ActiveTaskCount int    `json:"activeTaskCount"`
+	TaskCount       int    `json:"taskCount"`
+	CreatedAt       string `json:"createdAt,omitempty"`
+}
+
+type ExternalRef struct {
+	Label string `json:"label"`
+	URL   string `json:"url"`
+}
+
+type Task struct {
+	ID            string        `json:"id"`
+	Code          string        `json:"code"`
+	ProjectID     string        `json:"projectId"`
+	Title         string        `json:"title"`
+	Bucket        string        `json:"bucket"`
+	Type          string        `json:"type"`
+	Priority      string        `json:"priority"`
+	Urgency       string        `json:"urgency"`
+	Quadrant      string        `json:"quadrant"`
+	SortOrder     int           `json:"sortOrder"`
+	Epic          *string       `json:"epic"`
+	Tags          []string      `json:"tags"`
+	DependsOn     []string      `json:"dependsOn"`
+	CancelledDeps []string      `json:"cancelledDeps"`
+	ExternalRefs  []ExternalRef `json:"externalRefs"`
+	NextAction    string        `json:"nextAction"`
+	DetailMd      string        `json:"detailMd,omitempty"`
+	IsBlocked     bool          `json:"isBlocked"`
+	CreatedAt     string        `json:"createdAt"`
+	UpdatedAt     string        `json:"updatedAt"`
+	CompletedAt   *string       `json:"completedAt"`
+	ArchivedAt    *string       `json:"archivedAt"`
+}
+
+type TaskNote struct {
+	ID        string `json:"id"`
+	TaskCode  string `json:"taskCode"`
+	Content   string `json:"content"`
+	CreatedAt string `json:"createdAt"`
+}
+
+type EpicSummary struct {
+	Name  string `json:"name"`
+	Total int    `json:"total"`
+	Done  int    `json:"done"`
+}
+
+type Digest struct {
+	Total        int            `json:"total"`
+	Counts       map[string]int `json:"counts"`
+	Quadrants    map[string]int `json:"quadrants"`
+	Recommended  *Task          `json:"recommended"`
+	BlockedCount int            `json:"blockedCount"`
+	UpdatedAt    string         `json:"updatedAt"`
+}
+
+type ProjectsResponse struct {
+	Projects []Project `json:"projects"`
+}
+
+type ProjectResponse struct {
+	Project Project `json:"project"`
+}
+
+type DigestResponse struct {
+	Digest Digest `json:"digest"`
+}
+
+type TaskListResponse struct {
+	Tasks   []Task        `json:"tasks"`
+	Total   int           `json:"total"`
+	HasMore bool          `json:"hasMore"`
+	Tags    []string      `json:"tags"`
+	Epics   []EpicSummary `json:"epics"`
+}
+
+type TaskDetailResponse struct {
+	Task  Task       `json:"task"`
+	Notes []TaskNote `json:"notes"`
+}
+
+type TaskResponse struct {
+	Task Task `json:"task"`
+}
+
+type NoteResponse struct {
+	Note TaskNote `json:"note"`
+}
+
+// DryRunRequest describes an HTTP request previewed under --dry-run.
+type DryRunRequest struct {
+	DryRun  bool              `json:"dryRun"`
+	Method  string            `json:"method"`
+	URL     string            `json:"url"`
+	Query   map[string]string `json:"query,omitempty"`
+	Headers map[string]string `json:"headers"`
+	Body    any               `json:"body,omitempty"`
+}
+
+// Client talks to the Well-Laid Plans REST API.
+type Client struct {
+	BaseURL    string
+	APIKey     string
+	UserAgent  string
+	HTTPClient *http.Client
+}
+
+// New creates an API client with standard timeout.
+func New(baseURL, apiKey, userAgent string) *Client {
+	if userAgent == "" {
+		userAgent = "wlp-cli"
+	}
+	return &Client{
+		BaseURL:   strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		APIKey:    strings.TrimSpace(apiKey),
+		UserAgent: userAgent,
+		HTTPClient: &http.Client{
+			Timeout: 30 * time.Second,
+		},
+	}
+}
+
+// BuildDryRun constructs a redacted request preview without performing network I/O.
+func (c *Client) BuildDryRun(method, path string, query url.Values, body any) DryRunRequest {
+	fullURL := c.buildURL(path, query)
+	headers := map[string]string{
+		"Accept": "application/json",
+	}
+	if body != nil {
+		headers["Content-Type"] = "application/json"
+	}
+	if c.APIKey != "" {
+		headers["Authorization"] = "Bearer [REDACTED]"
+	}
+	qMap := map[string]string{}
+	for k, vals := range query {
+		if len(vals) > 0 {
+			qMap[k] = strings.Join(vals, ",")
+		}
+	}
+	if len(qMap) == 0 {
+		qMap = nil
+	}
+	return DryRunRequest{
+		DryRun:  true,
+		Method:  strings.ToUpper(method),
+		URL:     fullURL,
+		Query:   qMap,
+		Headers: headers,
+		Body:    body,
+	}
+}
+
+func (c *Client) buildURL(path string, query url.Values) string {
+	if !strings.HasPrefix(path, "/") {
+		path = "/" + path
+	}
+	full := c.BaseURL + path
+	if len(query) > 0 {
+		full += "?" + query.Encode()
+	}
+	return full
+}
+
+// Do executes an HTTP request and decodes the JSON response into out (if non-nil).
+func (c *Client) Do(method, path string, query url.Values, body any, out any) *output.CLIError {
+	fullURL := c.buildURL(path, query)
+
+	var bodyReader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return output.UsageError(fmt.Sprintf("failed to encode request body: %v", err), "")
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
+	req, err := http.NewRequest(strings.ToUpper(method), fullURL, bodyReader)
+	if err != nil {
+		return output.UsageError(fmt.Sprintf("invalid request URL %q: %v", fullURL, err), "Check your configured server URL with 'wlp config status'.")
+	}
+
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", c.UserAgent)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+
+	resp, err := c.HTTPClient.Do(req)
+	if err != nil {
+		return output.APIError(
+			"network_error",
+			fmt.Sprintf("request failed: %v", err),
+			"Verify the server is reachable and check your URL with 'wlp config status'.",
+			nil,
+		)
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20)) // 10 MiB safety limit
+	if err != nil {
+		return output.APIError(
+			"network_error",
+			fmt.Sprintf("failed to read response body: %v", err),
+			"",
+			nil,
+		)
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		msg := extractServerError(respBytes, http.StatusText(resp.StatusCode))
+		return output.AuthError(
+			fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg),
+			"Check your API key via 'wlp config status', 'wlp config init', or WLP_API_KEY.",
+		)
+	}
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		msg, issues := extractServerErrorWithIssues(respBytes, http.StatusText(resp.StatusCode))
+		errType := "api_error"
+		switch {
+		case resp.StatusCode == http.StatusNotFound:
+			errType = "not_found"
+		case resp.StatusCode == http.StatusBadRequest:
+			errType = "validation_error"
+		case resp.StatusCode >= 500:
+			errType = "server_error"
+		}
+		var details any
+		if len(issues) > 0 {
+			details = map[string]any{"status": resp.StatusCode, "issues": issues}
+		} else {
+			details = map[string]any{"status": resp.StatusCode}
+		}
+		return output.APIError(errType, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg), "", details)
+	}
+
+	if out == nil || len(bytes.TrimSpace(respBytes)) == 0 {
+		return nil
+	}
+
+	if err := json.Unmarshal(respBytes, out); err != nil {
+		return output.APIError(
+			"decode_error",
+			fmt.Sprintf("failed to decode server response: %v", err),
+			"Verify that the configured URL points to a Well-Laid Plans server.",
+			nil,
+		)
+	}
+	return nil
+}
+
+func extractServerError(body []byte, fallback string) string {
+	msg, _ := extractServerErrorWithIssues(body, fallback)
+	return msg
+}
+
+func extractServerErrorWithIssues(body []byte, fallback string) (string, []any) {
+	var parsed struct {
+		Error  string `json:"error"`
+		Issues []any  `json:"issues"`
+	}
+	if err := json.Unmarshal(body, &parsed); err == nil && strings.TrimSpace(parsed.Error) != "" {
+		return parsed.Error, parsed.Issues
+	}
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed != "" && len(trimmed) < 300 {
+		return trimmed, nil
+	}
+	return fallback, nil
+}

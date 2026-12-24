@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "well-laid-plans",
+  "main": "src/entry-cf.ts",
+  "compatibility_date": "2025-05-01",
+  "assets": {
+    "directory": "./dist/web",
+    "not_found_handling": "single-page-application",
+    "binding": "ASSETS"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "well-laid-plans-db",
+      "database_id": "REPLACE_WITH_YOUR_D1_DATABASE_ID",
+      "migrations_dir": "src/db/migrations"
+    }
+  ]
+}
