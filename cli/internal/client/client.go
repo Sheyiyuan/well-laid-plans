@@ -214,7 +214,7 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 
 	req, err := http.NewRequest(strings.ToUpper(method), fullURL, bodyReader)
 	if err != nil {
-		return output.UsageError(fmt.Sprintf("invalid request URL %q: %v", fullURL, err), "Check your configured server URL with 'wlp config status'.")
+		return output.UsageError(fmt.Sprintf("invalid request URL %q: %v", fullURL, err), "Check your configured server URL with 'wlp login status'.")
 	}
 
 	req.Header.Set("Accept", "application/json")
@@ -231,7 +231,7 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 		return output.APIError(
 			"network_error",
 			fmt.Sprintf("request failed: %v", err),
-			"Verify the server is reachable and check your URL with 'wlp config status'.",
+			"Verify the server is reachable and check your URL with 'wlp login status'.",
 			nil,
 		)
 	}
@@ -251,7 +251,7 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 		msg := extractServerError(respBytes, http.StatusText(resp.StatusCode))
 		return output.AuthError(
 			fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg),
-			"Check your API key via 'wlp config status', 'wlp config init', or WLP_API_KEY.",
+			"Check your API key via 'wlp login status', 'wlp login add', or WLP_API_KEY.",
 		)
 	}
 

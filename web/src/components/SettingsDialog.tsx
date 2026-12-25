@@ -13,12 +13,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useToast } from "@/components/ui/toast";
 import { api, getErrorMessage, isUnauthorizedError } from "@/lib/api";
 import { formatRelativeTime } from "@/lib/constants";
+import { THEMES, useTheme } from "@/lib/theme";
 import type { ApiKeyItem } from "@/lib/types";
+import { cn } from "@/lib/utils";
 
 interface SettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   username?: string;
+  authDisabled?: boolean;
   onDataChanged: () => void;
 }
 
@@ -34,10 +37,12 @@ export function SettingsDialog({
   open,
   onOpenChange,
   username,
+  authDisabled,
   onDataChanged,
 }: SettingsDialogProps) {
   const confirm = useConfirm();
   const toast = useToast();
+  const [theme, setTheme] = useTheme();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [tab, setTab] = useState<"general" | "keys" | "password">("general");
 
@@ -350,7 +355,9 @@ export function SettingsDialog({
       setConfirmPassword("");
       setPwdSuccess(true);
     } catch (err) {
-      if (!isUnauthorizedError(err)) {
+      if (isUnauthorizedError(err)) {
+        setPwdError("会话已过期，请重新登录");
+      } else {
         setPwdError(getErrorMessage(err, "更新失败"));
       }
     } finally {
@@ -365,7 +372,7 @@ export function SettingsDialog({
           <DialogTitle className="flex items-center gap-2">
             <span>设置</span>
             {username && (
-              <span className="font-mono text-[12px] font-normal text-neutral-400">
+              <span className="font-mono text-[12px] font-normal text-fg-muted">
                 {username}
               </span>
             )}
@@ -385,25 +392,145 @@ export function SettingsDialog({
               <TabsTrigger value="keys" className="flex-1">
                 API Keys
               </TabsTrigger>
-              <TabsTrigger value="password" className="flex-1">
-                密码
-              </TabsTrigger>
+              {!authDisabled && (
+                <TabsTrigger value="password" className="flex-1">
+                  密码
+                </TabsTrigger>
+              )}
             </TabsList>
           </div>
 
           <div className="min-h-0 flex-1 overflow-y-auto no-scrollbar px-5 pb-5">
             {/* General Tab */}
             <TabsContent value="general" className="space-y-5 pt-1">
+              {/* Theme Appearance */}
+              <div className="space-y-2.5">
+                <div className="text-[11.5px] font-medium text-fg-muted">
+                  外观
+                </div>
+                <div
+                  role="group"
+                  aria-label="外观主题"
+                  className="grid grid-cols-2 gap-2.5"
+                >
+                  {THEMES.map((item) => {
+                    const active = theme === item.id;
+                    const p = item.preview;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setTheme(item.id)}
+                        className={cn(
+                          "group flex flex-col rounded-lg border p-2 text-left transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary",
+                          active
+                            ? "border-primary bg-surface-hover/55"
+                            : "border-line bg-surface hover:border-line-strong hover:bg-surface-secondary/60"
+                        )}
+                      >
+                        {/* Miniature 2-pane UI preview */}
+                        <div
+                          className="flex h-11 w-full overflow-hidden rounded-[5px] border"
+                          style={{
+                            backgroundColor: p.bg,
+                            borderColor: p.border,
+                          }}
+                        >
+                          {/* Mini Sidebar */}
+                          <div
+                            className="flex w-[28%] shrink-0 flex-col justify-between border-r p-1.5"
+                            style={{
+                              backgroundColor: p.sidebar,
+                              borderColor: p.border,
+                            }}
+                          >
+                            <div className="space-y-1">
+                              <span
+                                className="block h-1 w-5 rounded-full opacity-75"
+                                style={{ backgroundColor: p.text }}
+                              />
+                              <span
+                                className="block h-1 w-7 rounded-full opacity-35"
+                                style={{ backgroundColor: p.muted }}
+                              />
+                            </div>
+                            <span
+                              className="block h-1 w-4 rounded-full opacity-30"
+                              style={{ backgroundColor: p.muted }}
+                            />
+                          </div>
+
+                          {/* Mini Matrix Canvas */}
+                          <div className="relative flex-1">
+                            {/* Mini axes */}
+                            <span
+                              className="absolute inset-y-1 left-1/2 w-px -translate-x-1/2"
+                              style={{ backgroundColor: p.border }}
+                            />
+                            <span
+                              className="absolute inset-x-1 top-1/2 h-px -translate-y-1/2"
+                              style={{ backgroundColor: p.border }}
+                            />
+                            {/* Mini accent CTA pill */}
+                            <span
+                              className="absolute right-1.5 top-1.5 h-1.5 w-3.5 rounded-full"
+                              style={{ backgroundColor: p.accent }}
+                            />
+                            {/* 4 tiny task-type dots */}
+                            <span
+                              className="absolute left-[26%] top-[30%] h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: p.types[0] }}
+                            />
+                            <span
+                              className="absolute left-[66%] top-[32%] h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: p.types[1] }}
+                            />
+                            <span
+                              className="absolute left-[32%] top-[68%] h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: p.types[2] }}
+                            />
+                            <span
+                              className="absolute left-[72%] top-[66%] h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: p.types[3] }}
+                            />
+                          </div>
+                        </div>
+
+                        {/* Label + Accent & Active Indicator (zero width/weight jitter) */}
+                        <div className="mt-2 flex items-center justify-between gap-2 px-0.5">
+                          <span className="truncate text-[12px] font-medium text-fg">
+                            {item.name}
+                          </span>
+                          <span className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className="h-2 w-2 rounded-full"
+                              style={{ backgroundColor: p.accent }}
+                            />
+                            <Check
+                              className={cn(
+                                "h-3 w-3 text-primary transition-opacity duration-150",
+                                active ? "opacity-100" : "opacity-0"
+                              )}
+                            />
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Auto Archive */}
-              <div className="space-y-2">
-                <div className="text-[11.5px] font-medium text-neutral-400">
+              <div className="space-y-2 border-t border-line pt-4">
+                <div className="text-[11.5px] font-medium text-fg-muted">
                   自动归档
                 </div>
                 <form
                   onSubmit={handleSaveSettings}
                   className="flex items-center justify-between gap-3"
                 >
-                  <div className="flex flex-wrap items-center gap-2 text-[13px] text-neutral-800">
+                  <div className="flex flex-wrap items-center gap-2 text-[13px] text-fg">
                     <span>已完成超过</span>
                     <Input
                       type="number"
@@ -420,7 +547,7 @@ export function SettingsDialog({
                     />
                     <span>天后自动归档</span>
                     {autoArchiveDays === 0 && (
-                      <span className="text-[12px] text-neutral-400">永不</span>
+                      <span className="text-[12px] text-fg-muted">永不</span>
                     )}
                   </div>
 
@@ -432,14 +559,14 @@ export function SettingsDialog({
                     保存
                   </Button>
                 </form>
-                <div className="h-5 text-[12px] font-medium text-emerald-600">
+                <div className="h-5 text-[12px] font-medium text-success">
                   {settingsSaved ? "已保存" : ""}
                 </div>
               </div>
 
               {/* Data Snapshot Export / Import */}
-              <div className="space-y-3 border-t border-neutral-200/70 pt-4">
-                <div className="text-[11.5px] font-medium text-neutral-400">
+              <div className="space-y-3 border-t border-line pt-4">
+                <div className="text-[11.5px] font-medium text-fg-muted">
                   数据
                 </div>
 
@@ -451,7 +578,7 @@ export function SettingsDialog({
                     onClick={() => void handleExport()}
                     className="h-8"
                   >
-                    <Download className="h-3.5 w-3.5 text-neutral-500" />
+                    <Download className="h-3.5 w-3.5 text-fg-muted" />
                     <span>导出快照</span>
                   </Button>
 
@@ -462,7 +589,7 @@ export function SettingsDialog({
                     onClick={() => fileInputRef.current?.click()}
                     className="h-8"
                   >
-                    <Upload className="h-3.5 w-3.5 text-neutral-500" />
+                    <Upload className="h-3.5 w-3.5 text-fg-muted" />
                     <span>导入快照</span>
                   </Button>
 
@@ -476,12 +603,12 @@ export function SettingsDialog({
                 </div>
 
                 {pendingImport && (
-                  <div className="space-y-2.5 rounded-md border border-neutral-200/80 bg-neutral-50/70 p-3">
+                  <div className="space-y-2.5 rounded-md border border-line-strong bg-surface-secondary p-3">
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
-                      <span className="truncate font-mono font-medium text-neutral-900">
+                      <span className="truncate font-mono font-medium text-fg">
                         {pendingImport.fileName}
                       </span>
-                      <span className="font-mono text-neutral-500 tabular-nums shrink-0">
+                      <span className="font-mono text-fg-muted tabular-nums shrink-0">
                         项目 {pendingImport.projectCount} · 需求{" "}
                         {pendingImport.taskCount} · 进展{" "}
                         {pendingImport.noteCount}
@@ -503,7 +630,7 @@ export function SettingsDialog({
                         variant="outline"
                         disabled={importing}
                         onClick={() => void handleExecuteImport("replace")}
-                        className="text-rose-600 hover:text-rose-700"
+                        className="text-danger hover:text-danger"
                       >
                         覆盖导入
                       </Button>
@@ -525,9 +652,9 @@ export function SettingsDialog({
 
                 <div className="h-5 text-[12px] font-medium">
                   {importError ? (
-                    <span className="text-rose-600">{importError}</span>
+                    <span className="text-danger">{importError}</span>
                   ) : importSuccess ? (
-                    <span className="text-emerald-600">{importSuccess}</span>
+                    <span className="text-success">{importSuccess}</span>
                   ) : null}
                 </div>
               </div>
@@ -555,8 +682,8 @@ export function SettingsDialog({
               </form>
 
               {createdPlainKey && (
-                <div className="space-y-2 rounded-md border border-neutral-200/80 bg-neutral-50 p-3">
-                  <div className="break-all font-mono text-[12px] text-neutral-900 select-all">
+                <div className="space-y-2 rounded-md border border-line-strong bg-surface-secondary p-3">
+                  <div className="break-all font-mono text-[12px] text-fg select-all">
                     {createdPlainKey}
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -568,9 +695,9 @@ export function SettingsDialog({
                       className="h-7 text-[11.5px]"
                     >
                       {copiedKey ? (
-                        <Check className="h-3 w-3 text-emerald-600" />
+                        <Check className="h-3 w-3 text-success" />
                       ) : (
-                        <Copy className="h-3 w-3 text-neutral-500" />
+                        <Copy className="h-3 w-3 text-fg-muted" />
                       )}
                       <span>{copiedKey ? "已复制" : "复制 Key"}</span>
                     </Button>
@@ -583,9 +710,9 @@ export function SettingsDialog({
                       className="h-7 text-[11.5px]"
                     >
                       {copiedMcp ? (
-                        <Check className="h-3 w-3 text-emerald-600" />
+                        <Check className="h-3 w-3 text-success" />
                       ) : (
-                        <Code2 className="h-3 w-3 text-neutral-500" />
+                        <Code2 className="h-3 w-3 text-fg-muted" />
                       )}
                       <span>{copiedMcp ? "已复制" : "复制 MCP JSON"}</span>
                     </Button>
@@ -598,9 +725,9 @@ export function SettingsDialog({
                       className="h-7 text-[11.5px]"
                     >
                       {copiedCli ? (
-                        <Check className="h-3 w-3 text-emerald-600" />
+                        <Check className="h-3 w-3 text-success" />
                       ) : (
-                        <Terminal className="h-3 w-3 text-neutral-500" />
+                        <Terminal className="h-3 w-3 text-fg-muted" />
                       )}
                       <span>{copiedCli ? "已复制" : "复制 CLI 命令"}</span>
                     </Button>
@@ -608,13 +735,13 @@ export function SettingsDialog({
                 </div>
               )}
 
-              <div className="divide-y divide-neutral-100 border-t border-neutral-200/70">
+              <div className="divide-y divide-line border-t border-line">
                 {loadingKeys && keys.length === 0 ? (
-                  <div className="py-6 text-center text-xs text-neutral-300">
+                  <div className="py-6 text-center text-xs text-fg-subtle">
                     —
                   </div>
                 ) : keys.length === 0 ? (
-                  <div className="py-6 text-center text-xs text-neutral-300">
+                  <div className="py-6 text-center text-xs text-fg-subtle">
                     —
                   </div>
                 ) : (
@@ -624,10 +751,10 @@ export function SettingsDialog({
                       className="flex items-center justify-between gap-3 py-2.5"
                     >
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13px] font-medium text-neutral-900">
+                        <div className="truncate text-[13px] font-medium text-fg">
                           {item.name}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-2 font-mono text-[11px] text-neutral-400">
+                        <div className="mt-0.5 flex items-center gap-2 font-mono text-[11px] text-fg-muted">
                           <span>{item.keyPrefix}...</span>
                           <span>·</span>
                           <span>
@@ -644,7 +771,7 @@ export function SettingsDialog({
                         variant="ghost"
                         onClick={() => void handleDeleteKey(item)}
                         aria-label={`吊销 ${item.name}`}
-                        className="text-neutral-400 hover:text-rose-600 shrink-0"
+                        className="text-fg-muted hover:text-danger shrink-0"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -655,53 +782,55 @@ export function SettingsDialog({
             </TabsContent>
 
             {/* Password Tab */}
-            <TabsContent value="password" className="pt-1">
-              <form onSubmit={handleChangePassword} className="space-y-3">
-                <Input
-                  type="password"
-                  value={currentPassword}
-                  onChange={(e) => setCurrentPassword(e.target.value)}
-                  placeholder="当前密码"
-                  autoComplete="current-password"
-                />
-                <Input
-                  type="password"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="新密码（至少 6 位）"
-                  autoComplete="new-password"
-                />
-                <Input
-                  type="password"
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  placeholder="确认新密码"
-                  autoComplete="new-password"
-                />
+            {!authDisabled && (
+              <TabsContent value="password" className="pt-1">
+                <form onSubmit={handleChangePassword} className="space-y-3">
+                  <Input
+                    type="password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    placeholder="当前密码"
+                    autoComplete="current-password"
+                  />
+                  <Input
+                    type="password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    placeholder="新密码（至少 6 位）"
+                    autoComplete="new-password"
+                  />
+                  <Input
+                    type="password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    placeholder="确认新密码"
+                    autoComplete="new-password"
+                  />
 
-                <div className="h-5 text-[12px] font-medium">
-                  {pwdError ? (
-                    <span className="text-rose-600">{pwdError}</span>
-                  ) : pwdSuccess ? (
-                    <span className="text-emerald-600">密码已更新</span>
-                  ) : null}
-                </div>
+                  <div className="h-5 text-[12px] font-medium">
+                    {pwdError ? (
+                      <span className="text-danger">{pwdError}</span>
+                    ) : pwdSuccess ? (
+                      <span className="text-success">密码已更新</span>
+                    ) : null}
+                  </div>
 
-                <div className="flex justify-end">
-                  <Button
-                    type="submit"
-                    disabled={
-                      !currentPassword ||
-                      !newPassword ||
-                      !confirmPassword ||
-                      pwdSaving
-                    }
-                  >
-                    更新密码
-                  </Button>
-                </div>
-              </form>
-            </TabsContent>
+                  <div className="flex justify-end">
+                    <Button
+                      type="submit"
+                      disabled={
+                        !currentPassword ||
+                        !newPassword ||
+                        !confirmPassword ||
+                        pwdSaving
+                      }
+                    >
+                      更新密码
+                    </Button>
+                  </div>
+                </form>
+              </TabsContent>
+            )}
           </div>
         </Tabs>
       </DialogContent>

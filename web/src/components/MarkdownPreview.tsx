@@ -18,14 +18,14 @@ function renderInline(text: string): React.ReactNode[] {
       nodes.push(
         <code
           key={key++}
-          className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono text-[12px] text-[#1D1D1F]"
+          className="rounded-md bg-code px-1.5 py-0.5 font-mono text-[12px] text-fg"
         >
           {token.slice(1, -1)}
         </code>
       );
     } else if (token.startsWith("**")) {
       nodes.push(
-        <strong key={key++} className="font-semibold text-[#1D1D1F]">
+        <strong key={key++} className="font-semibold text-fg">
           {token.slice(2, -2)}
         </strong>
       );
@@ -42,7 +42,7 @@ function renderInline(text: string): React.ReactNode[] {
           href={match[3]}
           target="_blank"
           rel="noreferrer noopener"
-          className="text-neutral-900 underline decoration-neutral-300 underline-offset-2 hover:decoration-neutral-900"
+          className="text-fg underline decoration-line-strong underline-offset-2 hover:decoration-fg"
         >
           {match[2]}
         </a>
@@ -88,7 +88,7 @@ export function MarkdownPreview({
       blocks.push(
         <pre
           key={blockKey++}
-          className="overflow-x-auto rounded-md border border-neutral-200/70 bg-neutral-50 p-3 font-mono text-[12px] leading-relaxed text-neutral-800"
+          className="overflow-x-auto rounded-md border border-line bg-surface-secondary p-3 font-mono text-[12px] leading-relaxed text-fg-secondary"
         >
           <code>{codeLines.join("\n")}</code>
         </pre>
@@ -101,10 +101,10 @@ export function MarkdownPreview({
       const text = line.replace(/^#{1,3}\s+/, "");
       const headingCls =
         level === 1
-          ? "text-[15px] font-semibold text-[#1D1D1F] pt-1"
+          ? "text-[15px] font-semibold text-fg pt-1"
           : level === 2
-            ? "text-[14px] font-semibold text-[#1D1D1F] pt-0.5"
-            : "text-[13px] font-semibold text-[#1D1D1F]";
+            ? "text-[14px] font-semibold text-fg pt-0.5"
+            : "text-[13px] font-semibold text-fg";
       blocks.push(
         <div key={blockKey++} className={headingCls}>
           {renderInline(text)}
@@ -116,22 +116,22 @@ export function MarkdownPreview({
 
     if (/^---+$/.test(line.trim())) {
       blocks.push(
-        <hr key={blockKey++} className="my-2 border-black/[0.06]" />
+        <hr key={blockKey++} className="my-2 border-line" />
       );
       i++;
       continue;
     }
 
-    if (line.startsWith("> ")) {
+    if (/^>(?:\s+|$)/.test(line)) {
       const quoteLines: string[] = [];
-      while (i < lines.length && lines[i].startsWith("> ")) {
-        quoteLines.push(lines[i].slice(2));
+      while (i < lines.length && /^>(?:\s+|$)/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^>\s?/, ""));
         i++;
       }
       blocks.push(
         <blockquote
           key={blockKey++}
-          className="border-l-2 border-neutral-300 pl-3 text-[13px] text-neutral-500"
+          className="border-l-2 border-line-strong pl-3 text-[13px] text-fg-muted"
         >
           {quoteLines.map((ql, idx) => (
             <div key={idx}>{renderInline(ql)}</div>
@@ -150,7 +150,7 @@ export function MarkdownPreview({
       blocks.push(
         <ul
           key={blockKey++}
-          className="list-disc space-y-1 pl-4 text-[13px] leading-relaxed text-[#1D1D1F]"
+          className="list-disc space-y-1 pl-4 text-[13px] leading-relaxed text-fg"
         >
           {items.map((item, idx) => (
             <li key={idx}>{renderInline(item)}</li>
@@ -169,7 +169,7 @@ export function MarkdownPreview({
       blocks.push(
         <ol
           key={blockKey++}
-          className="list-decimal space-y-1 pl-4 text-[13px] leading-relaxed text-[#1D1D1F]"
+          className="list-decimal space-y-1 pl-4 text-[13px] leading-relaxed text-fg"
         >
           {items.map((item, idx) => (
             <li key={idx}>{renderInline(item)}</li>
@@ -188,15 +188,19 @@ export function MarkdownPreview({
     while (
       i < lines.length &&
       lines[i].trim() !== "" &&
-      !/^(#{1,3}\s+|[-*]\s+|\d+\.\s+|>\s+|```|---+$)/.test(lines[i])
+      !/^(#{1,3}\s+|[-*]\s+|\d+\.\s+|>(?:\s+|$)|```|---+$)/.test(lines[i])
     ) {
+      paraLines.push(lines[i]);
+      i++;
+    }
+    if (paraLines.length === 0 && i < lines.length) {
       paraLines.push(lines[i]);
       i++;
     }
     blocks.push(
       <p
         key={blockKey++}
-        className="text-[13px] leading-relaxed text-[#1D1D1F]"
+        className="text-[13px] leading-relaxed text-fg"
       >
         {paraLines.map((pl, idx) => (
           <React.Fragment key={idx}>

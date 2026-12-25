@@ -51,7 +51,7 @@ var registry = []CommandSchema{
 		Command:        "login.add",
 		CLI:            "wlp login add",
 		Risk:           "write",
-		Summary:        "Save a server instance login to local config and verify connectivity via /api/auth/status",
+		Summary:        "Verify connectivity/auth via /api/auth/status and save a server instance login to local config",
 		Endpoint:       "GET /api/auth/status",
 		SupportsDryRun: true,
 		Params: []ParamSpec{
@@ -59,10 +59,12 @@ var registry = []CommandSchema{
 			{Name: "key", Flag: "--key", Type: "string", Required: true, Description: "API key for Bearer authentication"},
 			{Name: "name", Flag: "--name", Type: "string", Required: false, Description: "Instance login name (defaults to host[:port] derived from --url)"},
 			{Name: "default", Flag: "--default", Type: "boolean", Required: false, Default: false, Description: "Set this instance as the default login (automatic when config is empty)"},
+			{Name: "no-verify", Flag: "--no-verify", Type: "boolean", Required: false, Default: false, Description: "Skip live server connectivity/auth verification before saving"},
 		},
 		Examples: []string{
 			"wlp login add --url https://plan.example.com --key wlp_xxx",
 			"wlp login add --url http://127.0.0.1:18609 --key wlp_xxx --name local --default",
+			"wlp login add --url https://plan.example.com --key wlp_xxx --no-verify",
 		},
 	},
 	{
@@ -122,13 +124,14 @@ var registry = []CommandSchema{
 		Command:        "config.init",
 		CLI:            "wlp config init",
 		Risk:           "write",
-		Summary:        "Save server URL and API key to local config profile and verify connectivity via /api/auth/status",
+		Summary:        "Verify connectivity/auth via /api/auth/status and save server URL and API key to local config profile",
 		Endpoint:       "GET /api/auth/status",
 		SupportsDryRun: true,
 		Params: []ParamSpec{
 			{Name: "url", Flag: "--url", Type: "string", Required: true, Description: "Well-Laid Plans server base URL (e.g. https://plans.example.com)"},
 			{Name: "key", Flag: "--key", Type: "string", Required: true, Description: "API key for Bearer authentication"},
 			{Name: "profile", Flag: "--profile", Type: "string", Required: false, Default: "default", Description: "Profile name to save and activate"},
+			{Name: "no-verify", Flag: "--no-verify", Type: "boolean", Required: false, Default: false, Description: "Skip live server connectivity/auth verification before saving"},
 		},
 		Examples: []string{
 			"wlp config init --url http://localhost:18609 --key wlp_xxx",
@@ -232,12 +235,13 @@ var registry = []CommandSchema{
 			{Name: "unblocked", Flag: "--unblocked", Type: "boolean", Required: false, Default: false, Description: "Only include tasks that are not blocked by dependencies"},
 			{Name: "archived", Flag: "--archived", Type: "string", Required: false, Enum: ArchivedModes, Default: "exclude", Description: "Archive filter mode"},
 			{Name: "updated-since", Flag: "--updated-since", Type: "string", Required: false, Description: "Only tasks updated at or after ISO-8601 timestamp"},
-			{Name: "limit", Flag: "--limit", Type: "integer", Required: false, Description: "Limit number of returned tasks"},
+			{Name: "limit", Flag: "--limit", Type: "integer", Required: false, Description: "Limit number of returned tasks (server-side pagination)"},
+			{Name: "offset", Flag: "--offset", Type: "integer", Required: false, Default: 0, Description: "Number of matched tasks to skip for pagination"},
 			{Name: "full", Flag: "--full", Type: "boolean", Required: false, Default: false, Description: "Include detailMd in list response (disables compact=1)"},
 		},
 		Examples: []string{
 			"wlp task list --bucket ready --unblocked",
-			"wlp task list --priority P0,P1 --quadrant Q1 --limit 20 --json",
+			"wlp task list --priority P0,P1 --quadrant Q1 --limit 20 --offset 0 --json",
 			"wlp task list --archived only",
 		},
 	},
@@ -386,12 +390,12 @@ var registry = []CommandSchema{
 		Params: []ParamSpec{
 			{Name: "method", Positional: true, Type: "string", Required: true, Enum: APIMethods, Description: "HTTP method (DELETE is forbidden)"},
 			{Name: "path", Positional: true, Type: "string", Required: true, Description: "API path starting with /api/ (e.g. /api/views)"},
-			{Name: "params", Flag: "--params", Type: "string", Required: false, Repeatable: true, Description: "Query parameters as k=v,k2=v2 (repeatable)"},
+			{Name: "params", Flag: "--params", Type: "string", Required: false, Repeatable: true, Description: "Query parameter as k=v (repeatable, supports comma-separated values like bucket=ready,in_progress and '&'-separated pairs)"},
 			{Name: "data", Flag: "--data", Type: "string", Required: false, Description: "JSON request body; pass '-' to read from stdin"},
 		},
 		Examples: []string{
 			"wlp api GET /api/views",
-			"wlp api GET /api/tasks --params bucket=ready,compact=1",
+			"wlp api GET /api/tasks --params bucket=ready,in_progress --params compact=1",
 			"wlp api POST /api/views --data '{\"name\":\"Urgent Bugs\",\"filters\":{\"type\":[\"bug\"]}}' --dry-run",
 		},
 	},

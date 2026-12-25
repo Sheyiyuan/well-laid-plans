@@ -2,12 +2,14 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
 	"os"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"well-laid-plans/cli/internal/client"
@@ -88,9 +90,9 @@ func (a *App) Run(args []string) int {
 	case "api":
 		cliErr = a.runAPI(w, opts, rest[1:])
 	case "schema":
-		cliErr = a.runSchema(w, rest[1:])
+		cliErr = a.runSchema(w, opts, rest[1:])
 	case "version":
-		cliErr = a.runVersion(w)
+		cliErr = a.runVersion(w, opts)
 	default:
 		cliErr = output.UsageError(
 			fmt.Sprintf("unknown command: %s", rest[0]),
@@ -126,14 +128,14 @@ AGENT QUICKSTART
 
 COMMANDS
   Logins (multi-instance, alias: logins):
-    wlp login add --url <url> --key <key> [--name <n>] [--default] [write] Save instance & verify auth
+    wlp login add --url <url> --key <key> [--name <n>] [--default] [--no-verify] [write] Verify & save instance
     wlp login list                                                 [read]  List saved logins (alias: ls)
     wlp login default <name>                                       [write] Switch default login (alias: use)
     wlp login delete <name>                                        [write] Remove local login (alias: rm)
     wlp login status                                               [read]  Show active login & status
 
   Configuration (compat aliases):
-    wlp config init --url <url> --key <key> [--profile default]  [write] Save profile & verify auth
+    wlp config init --url <url> --key <key> [--profile default] [--no-verify] [write] Verify & save profile
     wlp config status                                            [read]  Show active config & status
     wlp config use <profile>                                     [write] Switch default profile
 
@@ -143,7 +145,7 @@ COMMANDS
     wlp project add --name <n> [--prefix] [--color]              [write] Create a project
 
   Tasks:
-    wlp task list [filters...] [--unblocked] [--archived] [--limit N] [read]  Query tasks (compact)
+    wlp task list [filters...] [--unblocked] [--archived] [--limit N] [--offset N] [read] Query tasks (compact)
     wlp task get <code>                                               [read]  Full detail + notes
     wlp task add --title <t> [fields...] [--detail <md|->]            [write] Create task
     wlp task edit <code> [fields...] [--detail <md|->]                [write] Partial update
@@ -153,7 +155,7 @@ COMMANDS
     wlp task restore <code>                                           [write] Restore archived task
 
   Utilities:
-    wlp api <METHOD> <PATH> [--params k=v,...] [--data <json|->] [write] Raw API escape hatch
+    wlp api <METHOD> <PATH> [--params k=v] [--data <json|->]     [write] Raw API escape hatch
     wlp schema [command]                                         [read]  Command & parameter schema
     wlp version                                                  [read]  CLI build version
 
@@ -242,6 +244,16 @@ func printCommandHelp(out io.Writer, key string) {
 
 // --- Client Resolution ---
 
+func rejectDryRun(opts GlobalOptions, command string) *output.CLIError {
+	if !opts.DryRun {
+		return nil
+	}
+	return output.UsageError(
+		fmt.Sprintf("--dry-run is not supported for '%s'", command),
+		"This command operates locally and does not preview HTTP requests. Remove --dry-run to execute.",
+	)
+}
+
 func resolveClient(opts GlobalOptions) (*client.Client, *config.Effective, *output.CLIError) {
 	eff, err := config.Resolve(config.ResolveOptions{
 		URL:     opts.URL,
@@ -249,6 +261,12 @@ func resolveClient(opts GlobalOptions) (*client.Client, *config.Effective, *outp
 		Profile: opts.Profile,
 	})
 	if err != nil {
+		if errors.Is(err, config.ErrProfileNotFound) {
+			return nil, nil, output.UsageError(
+				err.Error(),
+				"Run 'wlp login list' to inspect saved logins or add one with 'wlp login add'.",
+			)
+		}
 		return nil, nil, output.AuthError(
 			fmt.Sprintf("failed to load configuration: %v", err),
 			"Check ~/.config/wlp/config.json or pass --url and --key.",
@@ -283,11 +301,11 @@ func (a *App) runLogin(w *output.Writer, opts GlobalOptions, args []string) *out
 	case "add":
 		return a.runLoginAdd(w, opts, args[1:])
 	case "list", "ls":
-		return a.runLoginList(w, args[1:])
+		return a.runLoginList(w, opts, args[1:])
 	case "default", "use":
-		return a.runLoginDefault(w, args[1:])
+		return a.runLoginDefault(w, opts, args[1:])
 	case "delete", "rm":
-		return a.runLoginDelete(w, args[1:])
+		return a.runLoginDelete(w, opts, args[1:])
 	case "status":
 		return a.runConfigStatus(w, opts, args[1:])
 	default:
@@ -302,6 +320,7 @@ func (a *App) runLoginAdd(w *output.Writer, opts GlobalOptions, args []string) *
 	pf, err := parseCommandArgs(args, []flagDef{
 		{Name: "name"},
 		{Name: "default", IsBool: true},
+		{Name: "no-verify", IsBool: true},
 	})
 	if err != nil {
 		return err
@@ -309,7 +328,7 @@ func (a *App) runLoginAdd(w *output.Writer, opts GlobalOptions, args []string) *
 	if len(pf.positionals) > 0 {
 		return output.UsageError(
 			fmt.Sprintf("unexpected argument: %s", pf.positionals[0]),
-			"Usage: wlp login add --url <url> --key <api_key> [--name <name>] [--default]",
+			"Usage: wlp login add --url <url> --key <api_key> [--name <name>] [--default] [--no-verify]",
 		)
 	}
 
@@ -317,7 +336,7 @@ func (a *App) runLoginAdd(w *output.Writer, opts GlobalOptions, args []string) *
 	if rawURL == "" {
 		return output.UsageError(
 			"--url is required",
-			"Usage: wlp login add --url <url> --key <api_key> [--name <name>] [--default]",
+			"Usage: wlp login add --url <url> --key <api_key> [--name <name>] [--default] [--no-verify]",
 		)
 	}
 	parsedURL, uErr := url.Parse(rawURL)
@@ -331,7 +350,7 @@ func (a *App) runLoginAdd(w *output.Writer, opts GlobalOptions, args []string) *
 	if apiKey == "" {
 		return output.UsageError(
 			"--key is required",
-			"Usage: wlp login add --url <url> --key <api_key> [--name <name>] [--default]",
+			"Usage: wlp login add --url <url> --key <api_key> [--name <name>] [--default] [--no-verify]",
 		)
 	}
 
@@ -354,6 +373,7 @@ func (a *App) runLoginAdd(w *output.Writer, opts GlobalOptions, args []string) *
 
 	shouldSetDefault := pf.Bool("default") || !exists || len(fileCfg.Profiles) == 0 || strings.TrimSpace(fileCfg.ActiveProfile) == ""
 	isDefault := shouldSetDefault || fileCfg.ActiveProfile == name
+	noVerify := pf.Bool("no-verify")
 
 	c := client.New(rawURL, apiKey, "wlp-cli/"+Version)
 	if opts.DryRun {
@@ -364,12 +384,35 @@ func (a *App) runLoginAdd(w *output.Writer, opts GlobalOptions, args []string) *
 			"url":        rawURL,
 			"keyPreview": config.MaskKey(apiKey),
 			"default":    isDefault,
-			"check":      c.BuildDryRun("GET", "/api/auth/status", nil, nil),
+			"noVerify":   noVerify,
+		}
+		if !noVerify {
+			dr["check"] = c.BuildDryRun("GET", "/api/auth/status", nil, nil)
 		}
 		w.WriteSuccess(dr, func(out io.Writer) {
 			w.WritePrettyJSON(dr)
 		})
 		return nil
+	}
+
+	var check *connectivityCheck
+	if !noVerify {
+		p := probeServer(c, false)
+		if !p.Reachable {
+			return output.APIError(
+				"network_error",
+				fmt.Sprintf("failed to connect to %s: %s", rawURL, p.Error),
+				"Verify the server URL is reachable, or pass --no-verify to save offline.",
+				nil,
+			)
+		}
+		if !p.Authenticated && !p.AuthDisabled {
+			return output.AuthError(
+				"API key was rejected by server",
+				"Verify the API key in the web UI, or pass --no-verify to save without verification.",
+			)
+		}
+		check = &p
 	}
 
 	fileCfg.Profiles[name] = config.Profile{
@@ -383,17 +426,19 @@ func (a *App) runLoginAdd(w *output.Writer, opts GlobalOptions, args []string) *
 		return output.APIError("config_error", sErr.Error(), "", nil)
 	}
 
-	check := probeServer(c, false)
 	active := fileCfg.ActiveProfile
 	res := map[string]any{
-		"saved":        true,
-		"name":         name,
-		"default":      active == name,
-		"active":       active,
-		"configPath":   cfgPath,
-		"url":          rawURL,
-		"keyPreview":   config.MaskKey(apiKey),
-		"connectivity": check,
+		"saved":      true,
+		"verified":   !noVerify,
+		"name":       name,
+		"default":    active == name,
+		"active":     active,
+		"configPath": cfgPath,
+		"url":        rawURL,
+		"keyPreview": config.MaskKey(apiKey),
+	}
+	if check != nil {
+		res["connectivity"] = *check
 	}
 	w.WriteSuccess(res, func(out io.Writer) {
 		if active == name {
@@ -403,26 +448,25 @@ func (a *App) runLoginAdd(w *output.Writer, opts GlobalOptions, args []string) *
 		}
 		fmt.Fprintf(out, "URL:          %s\n", rawURL)
 		fmt.Fprintf(out, "Key:          %s\n", config.MaskKey(apiKey))
-		if check.Reachable {
-			authStr := "unauthenticated"
-			if check.Authenticated {
-				authStr = "authenticated"
-				if check.AuthMethod != "" {
-					authStr += " (" + check.AuthMethod + ")"
-				}
-			}
-			fmt.Fprintf(out, "Connectivity: reachable, %s\n", authStr)
-			if !check.Authenticated && !check.AuthDisabled {
-				fmt.Fprintln(out, "Warning:      API key was not accepted by server; verify key in web UI.")
-			}
-		} else {
-			fmt.Fprintf(out, "Connectivity: unreachable (%s)\n", check.Error)
+		if check == nil {
+			fmt.Fprintln(out, "Connectivity: skipped (--no-verify)")
+			return
 		}
+		authStr := "authenticated"
+		if check.AuthDisabled && !check.Authenticated {
+			authStr = "auth disabled"
+		} else if check.AuthMethod != "" {
+			authStr += " (" + check.AuthMethod + ")"
+		}
+		fmt.Fprintf(out, "Connectivity: reachable, %s\n", authStr)
 	})
 	return nil
 }
 
-func (a *App) runLoginList(w *output.Writer, args []string) *output.CLIError {
+func (a *App) runLoginList(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
+	if err := rejectDryRun(opts, "login list"); err != nil {
+		return err
+	}
 	pf, err := parseCommandArgs(args, nil)
 	if err != nil {
 		return err
@@ -476,7 +520,10 @@ func (a *App) runLoginList(w *output.Writer, args []string) *output.CLIError {
 	return nil
 }
 
-func (a *App) runLoginDefault(w *output.Writer, args []string) *output.CLIError {
+func (a *App) runLoginDefault(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
+	if err := rejectDryRun(opts, "login default"); err != nil {
+		return err
+	}
 	pf, err := parseCommandArgs(args, nil)
 	if err != nil {
 		return err
@@ -532,7 +579,10 @@ func (a *App) runLoginDefault(w *output.Writer, args []string) *output.CLIError 
 	return nil
 }
 
-func (a *App) runLoginDelete(w *output.Writer, args []string) *output.CLIError {
+func (a *App) runLoginDelete(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
+	if err := rejectDryRun(opts, "login delete"); err != nil {
+		return err
+	}
 	pf, err := parseCommandArgs(args, nil)
 	if err != nil {
 		return err
@@ -634,7 +684,7 @@ func (a *App) runConfig(w *output.Writer, opts GlobalOptions, args []string) *ou
 	case "status":
 		return a.runConfigStatus(w, opts, args[1:])
 	case "use":
-		return a.runConfigUse(w, args[1:])
+		return a.runConfigUse(w, opts, args[1:])
 	default:
 		return output.UsageError(
 			fmt.Sprintf("unknown config subcommand: %s", args[0]),
@@ -655,14 +705,16 @@ type connectivityCheck struct {
 }
 
 func (a *App) runConfigInit(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
-	pf, err := parseCommandArgs(args, nil)
+	pf, err := parseCommandArgs(args, []flagDef{
+		{Name: "no-verify", IsBool: true},
+	})
 	if err != nil {
 		return err
 	}
 	if len(pf.positionals) > 0 {
 		return output.UsageError(
 			fmt.Sprintf("unexpected argument: %s", pf.positionals[0]),
-			"Usage: wlp config init --url <url> --key <api_key> [--profile default]",
+			"Usage: wlp config init --url <url> --key <api_key> [--profile default] [--no-verify]",
 		)
 	}
 
@@ -670,7 +722,7 @@ func (a *App) runConfigInit(w *output.Writer, opts GlobalOptions, args []string)
 	if rawURL == "" {
 		return output.UsageError(
 			"--url is required",
-			"Usage: wlp config init --url <url> --key <api_key> [--profile default]",
+			"Usage: wlp config init --url <url> --key <api_key> [--profile default] [--no-verify]",
 		)
 	}
 	parsedURL, uErr := url.Parse(rawURL)
@@ -684,7 +736,7 @@ func (a *App) runConfigInit(w *output.Writer, opts GlobalOptions, args []string)
 	if apiKey == "" {
 		return output.UsageError(
 			"--key is required",
-			"Usage: wlp config init --url <url> --key <api_key> [--profile default]",
+			"Usage: wlp config init --url <url> --key <api_key> [--profile default] [--no-verify]",
 		)
 	}
 
@@ -698,6 +750,7 @@ func (a *App) runConfigInit(w *output.Writer, opts GlobalOptions, args []string)
 		return output.APIError("config_error", pErr.Error(), "", nil)
 	}
 
+	noVerify := pf.Bool("no-verify")
 	c := client.New(rawURL, apiKey, "wlp-cli/"+Version)
 	if opts.DryRun {
 		dr := map[string]any{
@@ -706,12 +759,35 @@ func (a *App) runConfigInit(w *output.Writer, opts GlobalOptions, args []string)
 			"profile":    profile,
 			"url":        rawURL,
 			"keyPreview": config.MaskKey(apiKey),
-			"check":      c.BuildDryRun("GET", "/api/auth/status", nil, nil),
+			"noVerify":   noVerify,
+		}
+		if !noVerify {
+			dr["check"] = c.BuildDryRun("GET", "/api/auth/status", nil, nil)
 		}
 		w.WriteSuccess(dr, func(out io.Writer) {
 			w.WritePrettyJSON(dr)
 		})
 		return nil
+	}
+
+	var check *connectivityCheck
+	if !noVerify {
+		p := probeServer(c, false)
+		if !p.Reachable {
+			return output.APIError(
+				"network_error",
+				fmt.Sprintf("failed to connect to %s: %s", rawURL, p.Error),
+				"Verify the server URL is reachable, or pass --no-verify to save offline.",
+				nil,
+			)
+		}
+		if !p.Authenticated && !p.AuthDisabled {
+			return output.AuthError(
+				"API key was rejected by server",
+				"Verify the API key in the web UI, or pass --no-verify to save without verification.",
+			)
+		}
+		check = &p
 	}
 
 	fileCfg, _, lErr := config.Load(cfgPath)
@@ -727,33 +803,31 @@ func (a *App) runConfigInit(w *output.Writer, opts GlobalOptions, args []string)
 		return output.APIError("config_error", sErr.Error(), "", nil)
 	}
 
-	check := probeServer(c, false)
 	res := map[string]any{
-		"saved":        true,
-		"profile":      profile,
-		"configPath":   cfgPath,
-		"url":          rawURL,
-		"keyPreview":   config.MaskKey(apiKey),
-		"connectivity": check,
+		"saved":      true,
+		"verified":   !noVerify,
+		"profile":    profile,
+		"configPath": cfgPath,
+		"url":        rawURL,
+		"keyPreview": config.MaskKey(apiKey),
+	}
+	if check != nil {
+		res["connectivity"] = *check
 	}
 	w.WriteSuccess(res, func(out io.Writer) {
 		fmt.Fprintf(out, "Saved profile %q to %s\n", profile, cfgPath)
 		fmt.Fprintf(out, "URL:          %s\n", rawURL)
-		if check.Reachable {
-			authStr := "unauthenticated"
-			if check.Authenticated {
-				authStr = "authenticated"
-				if check.AuthMethod != "" {
-					authStr += " (" + check.AuthMethod + ")"
-				}
-			}
-			fmt.Fprintf(out, "Connectivity: reachable, %s\n", authStr)
-			if !check.Authenticated && !check.AuthDisabled {
-				fmt.Fprintln(out, "Warning:      API key was not accepted by server; verify key in web UI.")
-			}
-		} else {
-			fmt.Fprintf(out, "Connectivity: unreachable (%s)\n", check.Error)
+		if check == nil {
+			fmt.Fprintln(out, "Connectivity: skipped (--no-verify)")
+			return
 		}
+		authStr := "authenticated"
+		if check.AuthDisabled && !check.Authenticated {
+			authStr = "auth disabled"
+		} else if check.AuthMethod != "" {
+			authStr += " (" + check.AuthMethod + ")"
+		}
+		fmt.Fprintf(out, "Connectivity: reachable, %s\n", authStr)
 	})
 	return nil
 }
@@ -766,7 +840,7 @@ func (a *App) runConfigStatus(w *output.Writer, opts GlobalOptions, args []strin
 	if len(pf.positionals) > 0 {
 		return output.UsageError(
 			fmt.Sprintf("unexpected argument: %s", pf.positionals[0]),
-			"Usage: wlp config status",
+			"Usage: wlp login status",
 		)
 	}
 
@@ -776,6 +850,9 @@ func (a *App) runConfigStatus(w *output.Writer, opts GlobalOptions, args []strin
 		Profile: opts.Profile,
 	})
 	if rErr != nil {
+		if errors.Is(rErr, config.ErrProfileNotFound) {
+			return output.UsageError(rErr.Error(), "Run 'wlp login list' to inspect saved logins.")
+		}
 		return output.AuthError(rErr.Error(), "Inspect ~/.config/wlp/config.json.")
 	}
 
@@ -853,7 +930,10 @@ func (a *App) runConfigStatus(w *output.Writer, opts GlobalOptions, args []strin
 	return nil
 }
 
-func (a *App) runConfigUse(w *output.Writer, args []string) *output.CLIError {
+func (a *App) runConfigUse(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
+	if err := rejectDryRun(opts, "config use"); err != nil {
+		return err
+	}
 	pf, err := parseCommandArgs(args, nil)
 	if err != nil {
 		return err
@@ -875,8 +955,8 @@ func (a *App) runConfigUse(w *output.Writer, args []string) *output.CLIError {
 	}
 	if !exists || len(fileCfg.Profiles) == 0 {
 		return output.AuthError(
-			"no profiles configured yet",
-			"Run 'wlp config init --url <url> --key <api_key> [--profile <name>]' first.",
+			"no logins configured yet",
+			"Run 'wlp login add --url <url> --key <api_key> [--name <name>]' first.",
 		)
 	}
 	if _, ok := fileCfg.Profiles[target]; !ok {
@@ -1149,6 +1229,7 @@ func (a *App) runTaskList(w *output.Writer, opts GlobalOptions, args []string) *
 		{Name: "archived"},
 		{Name: "updated-since"},
 		{Name: "limit"},
+		{Name: "offset"},
 		{Name: "full", IsBool: true},
 	})
 	if err != nil {
@@ -1199,6 +1280,17 @@ func (a *App) runTaskList(w *output.Writer, opts GlobalOptions, args []string) *
 		}
 		limit = n
 	}
+	offset := 0
+	if pf.Seen("offset") {
+		n, err := pf.Int("offset")
+		if err != nil {
+			return err
+		}
+		if n < 0 {
+			return output.UsageError("--offset must be >= 0", "Example: --offset 20")
+		}
+		offset = n
+	}
 
 	c, _, err := resolveClient(opts)
 	if err != nil {
@@ -1245,6 +1337,12 @@ func (a *App) runTaskList(w *output.Writer, opts GlobalOptions, args []string) *
 	if v := strings.TrimSpace(pf.String("updated-since")); v != "" {
 		q.Set("updatedSince", v)
 	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	if pf.Seen("offset") {
+		q.Set("offset", strconv.Itoa(offset))
+	}
 
 	if opts.DryRun {
 		dr := c.BuildDryRun("GET", "/api/tasks", q, nil)
@@ -1259,10 +1357,20 @@ func (a *App) runTaskList(w *output.Writer, opts GlobalOptions, args []string) *
 	if resp.Tasks == nil {
 		resp.Tasks = []client.Task{}
 	}
-	resp.Total = len(resp.Tasks)
-	if limit > 0 && len(resp.Tasks) > limit {
-		resp.Tasks = resp.Tasks[:limit]
-		resp.HasMore = true
+	if resp.Total == 0 && len(resp.Tasks) > 0 {
+		// Backward-compatible fallback for older servers that omit total/hasMore.
+		resp.Total = len(resp.Tasks)
+		if offset > 0 {
+			if offset >= len(resp.Tasks) {
+				resp.Tasks = []client.Task{}
+			} else {
+				resp.Tasks = resp.Tasks[offset:]
+			}
+		}
+		if limit > 0 && len(resp.Tasks) > limit {
+			resp.Tasks = resp.Tasks[:limit]
+			resp.HasMore = true
+		}
 	}
 
 	w.WriteSuccess(resp, func(out io.Writer) {
@@ -1736,19 +1844,12 @@ func (a *App) runAPI(w *output.Writer, opts GlobalOptions, args []string) *outpu
 	}
 
 	for _, rawParam := range pf.Strings("params") {
-		for _, pair := range strings.Split(rawParam, ",") {
-			pair = strings.TrimSpace(pair)
-			if pair == "" {
-				continue
-			}
-			k, v, ok := strings.Cut(pair, "=")
-			if !ok || strings.TrimSpace(k) == "" {
-				return output.UsageError(
-					fmt.Sprintf("invalid --params entry %q", pair),
-					"Use k=v or k1=v1,k2=v2.",
-				)
-			}
-			q.Add(strings.TrimSpace(k), strings.TrimSpace(v))
+		pairs, pErr := parseAPIParamsEntry(rawParam)
+		if pErr != nil {
+			return pErr
+		}
+		for _, kv := range pairs {
+			q.Add(kv[0], kv[1])
 		}
 	}
 
@@ -1788,7 +1889,10 @@ func (a *App) runAPI(w *output.Writer, opts GlobalOptions, args []string) *outpu
 
 // --- schema ---
 
-func (a *App) runSchema(w *output.Writer, args []string) *output.CLIError {
+func (a *App) runSchema(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
+	if err := rejectDryRun(opts, "schema"); err != nil {
+		return err
+	}
 	pf, err := parseCommandArgs(args, nil)
 	if err != nil {
 		return err
@@ -1817,7 +1921,10 @@ func (a *App) runSchema(w *output.Writer, args []string) *output.CLIError {
 
 // --- version ---
 
-func (a *App) runVersion(w *output.Writer) *output.CLIError {
+func (a *App) runVersion(w *output.Writer, opts GlobalOptions) *output.CLIError {
+	if err := rejectDryRun(opts, "version"); err != nil {
+		return err
+	}
 	info := map[string]string{
 		"version":   Version,
 		"commit":    Commit,
@@ -1867,6 +1974,66 @@ func validateEnumCSV(flagName string, values, allowed []string) *output.CLIError
 		}
 	}
 	return nil
+}
+
+func isParamKey(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		isAllowedPunct := c == '_' || c == '-' || c == '.'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit && !isAllowedPunct {
+			return false
+		}
+	}
+	return true
+}
+
+func parseAPIParamsEntry(rawParam string) ([][2]string, *output.CLIError) {
+	var out [][2]string
+	for _, ampPart := range strings.Split(rawParam, "&") {
+		ampPart = strings.TrimSpace(ampPart)
+		if ampPart == "" {
+			continue
+		}
+		// Support comma-separated values like bucket=ready,in_progress while staying
+		// backward-compatible with legacy k1=v1,k2=v2 when a comma segment starts with key=.
+		rawPieces := strings.Split(ampPart, ",")
+		merged := make([]string, 0, len(rawPieces))
+		for _, piece := range rawPieces {
+			trimmed := strings.TrimSpace(piece)
+			if len(merged) == 0 {
+				merged = append(merged, trimmed)
+				continue
+			}
+			if k, _, hasEq := strings.Cut(trimmed, "="); hasEq && isParamKey(strings.TrimSpace(k)) {
+				merged = append(merged, trimmed)
+			} else {
+				merged[len(merged)-1] = merged[len(merged)-1] + "," + trimmed
+			}
+		}
+		for _, pair := range merged {
+			pair = strings.TrimSpace(pair)
+			if pair == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(pair, "=")
+			if !ok || strings.TrimSpace(k) == "" {
+				return nil, output.UsageError(
+					fmt.Sprintf("invalid --params entry %q", pair),
+					"Use repeatable --params k=v or '&'-separated pairs (e.g. --params bucket=ready,in_progress --params compact=1).",
+				)
+			}
+			out = append(out, [2]string{strings.TrimSpace(k), strings.TrimSpace(v)})
+		}
+	}
+	return out, nil
 }
 
 func parseExternalRefs(raws []string) ([]client.ExternalRef, *output.CLIError) {

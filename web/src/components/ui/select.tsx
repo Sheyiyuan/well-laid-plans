@@ -31,7 +31,7 @@ function SelectTrigger({
     <SelectPrimitive.Trigger
       data-slot="select-trigger"
       className={cn(
-        "flex h-8 w-full items-center justify-between gap-1.5 rounded-md border border-neutral-200 bg-white px-2.5 text-[12.5px] text-neutral-900 transition-colors duration-150 hover:bg-neutral-50 focus:border-neutral-400 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer [&>span]:line-clamp-1",
+        "flex h-8 w-full items-center justify-between gap-1.5 rounded-md border border-line-strong bg-surface px-2.5 text-[12.5px] text-fg transition-colors duration-150 hover:bg-surface-hover focus:border-fg-muted focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer [&>span]:line-clamp-1",
         className
       )}
       {...props}
@@ -39,7 +39,7 @@ function SelectTrigger({
       {children}
       {!hideChevron && (
         <SelectPrimitive.Icon asChild>
-          <ChevronDown className="h-3.5 w-3.5 text-neutral-400 shrink-0" />
+          <ChevronDown className="h-3.5 w-3.5 text-fg-muted shrink-0" />
         </SelectPrimitive.Icon>
       )}
     </SelectPrimitive.Trigger>
@@ -59,7 +59,7 @@ function SelectContent({
         position={position}
         sideOffset={4}
         className={cn(
-          "slate-popover relative z-50 max-h-72 min-w-[7.5rem] overflow-hidden rounded-lg border border-neutral-200/80 bg-white p-1 text-neutral-900 shadow-[0_8px_24px_rgba(0,0,0,0.08)]",
+          "slate-popover relative z-50 max-h-72 min-w-[7.5rem] overflow-hidden rounded-lg border border-line-strong bg-surface-elevated p-1 text-fg shadow-[var(--wlp-shadow-sm)]",
           position === "popper" &&
             "w-[var(--radix-select-trigger-width)] min-w-[124px]",
           className
@@ -83,7 +83,7 @@ function SelectItem({
     <SelectPrimitive.Item
       data-slot="select-item"
       className={cn(
-        "relative flex w-full cursor-pointer select-none items-center gap-2 rounded-md py-1.5 pl-2.5 pr-7 text-[12.5px] outline-none transition-colors focus:bg-neutral-100 data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
+        "relative flex w-full cursor-pointer select-none items-center gap-2 rounded-md py-1.5 pl-2.5 pr-7 text-[12.5px] outline-none transition-colors focus:bg-surface-hover data-[disabled]:pointer-events-none data-[disabled]:opacity-50",
         className
       )}
       {...props}
@@ -91,7 +91,7 @@ function SelectItem({
       <SelectPrimitive.ItemText>{children}</SelectPrimitive.ItemText>
       <span className="absolute right-2 flex h-3.5 w-3.5 items-center justify-center">
         <SelectPrimitive.ItemIndicator>
-          <Check className="h-3.5 w-3.5 text-neutral-900" />
+          <Check className="h-3.5 w-3.5 text-fg" />
         </SelectPrimitive.ItemIndicator>
       </span>
     </SelectPrimitive.Item>
@@ -105,7 +105,7 @@ function SelectSeparator({
   return (
     <SelectPrimitive.Separator
       data-slot="select-separator"
-      className={cn("-mx-1 my-1 h-px bg-neutral-200/70", className)}
+      className={cn("-mx-1 my-1 h-px bg-line", className)}
       {...props}
     />
   );

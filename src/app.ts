@@ -1,4 +1,5 @@
 import { Hono, type Context, type MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import type { SqlExecutor } from "./db/init.js";
 import type { SlateDb } from "./db/schema.js";
@@ -10,11 +11,7 @@ import {
   isHttpsRequest,
   type AuthResult,
 } from "./core/auth.js";
-import {
-  parseCsvParam,
-  parseEnumCsv,
-  parseQuadrantsCsv,
-} from "./core/logic.js";
+import { parseCsvParam } from "./core/logic.js";
 import { SlateError, SlateService } from "./core/service.js";
 import {
   BUCKETS,
@@ -24,6 +21,7 @@ import {
   CreateViewSchema,
   ImportSnapshotSchema,
   PRIORITIES,
+  QUADRANTS,
   TASK_TYPES,
   URGENCIES,
   UpdateSettingsSchema,
@@ -65,18 +63,23 @@ export type RuntimeResolver<E extends object> = (
   c: Context<AppEnv<E>>,
 ) => RuntimeContext;
 
+const DEFAULT_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
+const IMPORT_BODY_LIMIT_BYTES = 16 * 1024 * 1024;
+const MAX_TASK_LIST_LIMIT = 500;
+const MUTATION_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
+
 const SetupSchema = z.object({
   username: z.string().trim().min(1).max(64),
   password: z.string().min(6).max(256),
 });
 
 const LoginSchema = z.object({
-  username: z.string().trim().min(1),
-  password: z.string().min(1),
+  username: z.string().trim().min(1).max(128),
+  password: z.string().min(1).max(256),
 });
 
 const ChangePasswordSchema = z.object({
-  currentPassword: z.string().min(1),
+  currentPassword: z.string().min(1).max(256),
   newPassword: z.string().min(6).max(256),
 });
 
@@ -97,14 +100,84 @@ function parseBoolParam(value: string | undefined): boolean {
   return lower === "true" || lower === "1";
 }
 
-function parseArchivedMode(value: string | undefined): ArchivedMode {
-  if (value === "only") {
+function parseStrictEnumCsv<T extends string>(
+  paramName: string,
+  value: string | undefined,
+  allowed: readonly T[],
+): T[] | undefined {
+  if (value === undefined) return undefined;
+  const items = parseCsvParam(value);
+  if (!items) return undefined;
+  const out: T[] = [];
+  for (const item of items) {
+    if (!(allowed as readonly string[]).includes(item)) {
+      throw new SlateError(
+        `Invalid ${paramName} value '${item}'. Allowed: ${allowed.join(", ")}`,
+        400,
+      );
+    }
+    out.push(item as T);
+  }
+  return out;
+}
+
+function parseStrictArchivedMode(value: string | undefined): ArchivedMode {
+  if (!value) {
+    return "exclude";
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "exclude") {
+    return "exclude";
+  }
+  if (trimmed === "only") {
     return "only";
   }
-  if (value === "include" || value === "all") {
+  if (trimmed === "include" || trimmed === "all") {
     return "include";
   }
-  return "exclude";
+  throw new SlateError(
+    `Invalid archived value '${trimmed}'. Allowed: exclude, only, include`,
+    400,
+  );
+}
+
+function parseStrictUpdatedSince(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const trimmed = value.trim();
+  if (!trimmed) return undefined;
+  if (!Number.isFinite(Date.parse(trimmed))) {
+    throw new SlateError(
+      `Invalid updatedSince timestamp '${trimmed}'. Expected an ISO-8601 date string.`,
+      400,
+    );
+  }
+  return trimmed;
+}
+
+function parseOptionalIntParam(
+  paramName: string,
+  raw: string | undefined,
+  min: number,
+  max?: number,
+): number | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new SlateError(
+      `Invalid ${paramName} value '${trimmed}'. Expected an integer.`,
+      400,
+    );
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(parsed) || parsed < min || (max !== undefined && parsed > max)) {
+    const range = max !== undefined ? `${min}..${max}` : `>= ${min}`;
+    throw new SlateError(
+      `Invalid ${paramName} value '${trimmed}'. Expected an integer in range ${range}.`,
+      400,
+    );
+  }
+  return parsed;
 }
 
 function parseMultiCsvParam(values: string[] | undefined): string[] | undefined {
@@ -134,16 +207,16 @@ function parseTagQuery(c: Context): string[] | undefined {
 function parseTaskFilterFromQuery(c: Context): TaskFilter {
   return {
     projectId: parseCsvParam(c.req.query("projectId")),
-    bucket: parseEnumCsv(c.req.query("bucket"), BUCKETS),
+    bucket: parseStrictEnumCsv("bucket", c.req.query("bucket"), BUCKETS),
     tags: parseTagQuery(c),
-    type: parseEnumCsv(c.req.query("type"), TASK_TYPES),
-    quadrant: parseQuadrantsCsv(c.req.query("quadrant")),
-    priority: parseEnumCsv(c.req.query("priority"), PRIORITIES),
-    urgency: parseEnumCsv(c.req.query("urgency"), URGENCIES),
+    type: parseStrictEnumCsv("type", c.req.query("type"), TASK_TYPES),
+    quadrant: parseStrictEnumCsv("quadrant", c.req.query("quadrant"), QUADRANTS),
+    priority: parseStrictEnumCsv("priority", c.req.query("priority"), PRIORITIES),
+    urgency: parseStrictEnumCsv("urgency", c.req.query("urgency"), URGENCIES),
     epic: parseCsvParam(c.req.query("epic")),
     unblockedOnly: parseBoolParam(c.req.query("unblockedOnly")),
-    archived: parseArchivedMode(c.req.query("archived")),
-    updatedSince: c.req.query("updatedSince") || undefined,
+    archived: parseStrictArchivedMode(c.req.query("archived")),
+    updatedSince: parseStrictUpdatedSince(c.req.query("updatedSince")),
     q: c.req.query("q") || undefined,
   };
 }
@@ -222,11 +295,117 @@ async function readJsonBody(c: Context): Promise<unknown> {
   }
 }
 
+function resolveRequestOrigins(c: Context, trustProxy: boolean): Set<string> {
+  const origins = new Set<string>();
+  let parsedUrl: URL | null = null;
+  try {
+    parsedUrl = new URL(c.req.url);
+    origins.add(parsedUrl.origin);
+  } catch {
+    // ignore malformed URL
+  }
+  if (trustProxy) {
+    const fwdHost =
+      c.req.header("x-forwarded-host")?.split(",")[0]?.trim() ||
+      c.req.header("host")?.split(",")[0]?.trim() ||
+      parsedUrl?.host;
+    const fwdProto =
+      c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase() ||
+      parsedUrl?.protocol.replace(/:$/, "").toLowerCase();
+    if (fwdHost && (fwdProto === "http" || fwdProto === "https")) {
+      try {
+        origins.add(new URL(`${fwdProto}://${fwdHost}`).origin);
+      } catch {
+        // ignore malformed forwarded host
+      }
+    }
+  }
+  return origins;
+}
+
+function isJsonContentType(contentType: string): boolean {
+  const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "application/json" || mediaType.endsWith("+json");
+}
+
+function enforceSessionCsrf<E extends object>(
+  c: Context<AppEnv<E>>,
+  rt: RuntimeContext,
+  auth: AuthResult,
+): void {
+  if (auth.authDisabled || auth.authMethod !== "session") {
+    return;
+  }
+  if (!MUTATION_METHODS.has(c.req.method.toUpperCase())) {
+    return;
+  }
+
+  const origin = c.req.header("Origin")?.trim() ?? "";
+  const allowedOrigins = rt.allowedOrigins ?? [];
+  const sameOrigins = resolveRequestOrigins(c, Boolean(rt.trustProxy));
+  const isExplicitlyAllowedOrigin =
+    origin.length > 0 && allowedOrigins.includes(origin);
+
+  if (origin.length > 0 && !sameOrigins.has(origin) && !isExplicitlyAllowedOrigin) {
+    throw new SlateError("Cross-origin request blocked", 403);
+  }
+
+  const secFetchSite = c.req.header("Sec-Fetch-Site")?.trim().toLowerCase() ?? "";
+  if (
+    secFetchSite &&
+    secFetchSite !== "same-origin" &&
+    secFetchSite !== "none" &&
+    !isExplicitlyAllowedOrigin
+  ) {
+    throw new SlateError("Cross-site request blocked", 403);
+  }
+
+  const contentType = c.req.header("Content-Type")?.trim() ?? "";
+  const contentLengthRaw = c.req.header("Content-Length")?.trim() ?? "";
+  const contentLength = contentLengthRaw ? Number.parseInt(contentLengthRaw, 10) : 0;
+  const hasTransferEncoding = Boolean(c.req.header("Transfer-Encoding")?.trim());
+  const hasBody =
+    (Number.isFinite(contentLength) && contentLength > 0) || hasTransferEncoding;
+
+  if ((hasBody || contentType.length > 0) && !isJsonContentType(contentType)) {
+    throw new SlateError(
+      "Content-Type must be application/json for session mutations",
+      415,
+    );
+  }
+}
+
+function isSensitiveNoStorePath(pathname: string): boolean {
+  return (
+    pathname.startsWith("/api/auth/") ||
+    pathname === "/api/keys" ||
+    pathname.startsWith("/api/keys/") ||
+    pathname === "/api/export"
+  );
+}
+
 export function createApp<E extends object = Record<string, unknown>>(
   resolveRuntime: RuntimeResolver<E>,
 ): Hono<AppEnv<E>> {
   const app = new Hono<AppEnv<E>>();
-  const loginRateLimiter = new LoginRateLimiter();
+  const loginUserRateLimiter = new LoginRateLimiter(5, 15 * 60 * 1000);
+  const loginIpRateLimiter = new LoginRateLimiter(20, 15 * 60 * 1000);
+  const passwordUserRateLimiter = new LoginRateLimiter(5, 15 * 60 * 1000);
+  const passwordIpRateLimiter = new LoginRateLimiter(20, 15 * 60 * 1000);
+
+  const applySecurityHeaders = (c: Context<AppEnv<E>>) => {
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("X-Frame-Options", "DENY");
+    c.header("Referrer-Policy", "same-origin");
+    if (isSensitiveNoStorePath(c.req.path)) {
+      c.header("Cache-Control", "no-store");
+    }
+  };
+
+  app.use("*", async (c, next) => {
+    await next();
+    applySecurityHeaders(c);
+  });
 
   app.use(
     "/api/*",
@@ -249,11 +428,30 @@ export function createApp<E extends object = Record<string, unknown>>(
     }),
   );
 
+  const apiBodyLimit = bodyLimit({
+    maxSize: DEFAULT_BODY_LIMIT_BYTES,
+    onError: (c) => c.json({ error: "Request body too large" }, 413),
+  });
+  const importBodyLimit = bodyLimit({
+    maxSize: IMPORT_BODY_LIMIT_BYTES,
+    onError: (c) => c.json({ error: "Request body too large" }, 413),
+  });
+
+  app.use("/api/import", importBodyLimit);
+  app.use("/api/*", async (c, next) => {
+    if (c.req.path === "/api/import") {
+      return next();
+    }
+    return apiBodyLimit(c, next);
+  });
+  app.use("/mcp", apiBodyLimit);
+
   app.onError((err, c) => {
+    applySecurityHeaders(c);
     if (err instanceof SlateError) {
       return c.json(
         { error: err.message },
-        err.status as 400 | 401 | 403 | 404 | 409 | 429 | 500,
+        err.status as 400 | 401 | 403 | 404 | 409 | 413 | 415 | 429 | 500 | 503,
       );
     }
     if (err instanceof z.ZodError) {
@@ -283,8 +481,17 @@ export function createApp<E extends object = Record<string, unknown>>(
   };
 
   // Public routes
-  app.get("/api/health", (c) => {
+  app.get("/api/health", async (c) => {
     const rt = resolveRuntime(c);
+    try {
+      await rt.executor.query("SELECT 1");
+    } catch (err) {
+      console.error("[well-laid-plans] health check DB probe failed:", err);
+      return c.json(
+        { ok: false, runtime: rt.runtime, error: "Database unavailable" },
+        503,
+      );
+    }
     return c.json({ ok: true, runtime: rt.runtime });
   });
 
@@ -333,11 +540,15 @@ export function createApp<E extends object = Record<string, unknown>>(
     await rt.ensureReady();
     const body = LoginSchema.parse(await readJsonBody(c));
     const trustProxy = Boolean(rt.trustProxy);
-    const userKey = `user:${body.username.trim().toLowerCase()}`;
-    const clientIp = extractClientIp(c, trustProxy);
-    const rateKeys = clientIp ? [userKey, `ip:${clientIp}`] : [userKey];
+    const normalizedUser = body.username.trim().toLowerCase();
+    const clientIp = extractClientIp(c, trustProxy) ?? "unknown";
+    const ipKey = `ip:${clientIp}`;
+    const ipUserKey = `ipuser:${clientIp}:${normalizedUser}`;
 
-    if (loginRateLimiter.isBlocked(rateKeys)) {
+    if (
+      loginUserRateLimiter.isBlocked([ipUserKey]) ||
+      loginIpRateLimiter.isBlocked([ipKey])
+    ) {
       c.header("Retry-After", "900");
       return c.json(
         { error: "Too many failed login attempts. Please try again later." },
@@ -351,7 +562,7 @@ export function createApp<E extends object = Record<string, unknown>>(
         body.username,
         body.password,
       );
-      loginRateLimiter.clear(userKey);
+      loginUserRateLimiter.clear(ipUserKey);
       c.header(
         "Set-Cookie",
         buildSessionCookie(sessionToken, isHttpsRequest(c.req.raw, trustProxy)),
@@ -359,13 +570,14 @@ export function createApp<E extends object = Record<string, unknown>>(
       return c.json({ ok: true, username });
     } catch (err) {
       if (err instanceof SlateError && err.status === 401) {
-        loginRateLimiter.recordFailure(rateKeys);
+        loginUserRateLimiter.recordFailure([ipUserKey]);
+        loginIpRateLimiter.recordFailure([ipKey]);
       }
       throw err;
     }
   });
 
-  // Auth middleware for all protected /api/* routes
+  // Auth + CSRF middleware for all protected /api/* routes
   app.use("/api/*", async (c, next) => {
     if (PUBLIC_API_PATHS.has(c.req.path)) {
       return next();
@@ -381,11 +593,12 @@ export function createApp<E extends object = Record<string, unknown>>(
     if (!result.authenticated) {
       return c.json({ error: "Unauthorized" }, 401);
     }
+    enforceSessionCsrf(c, rt, result);
     c.set("auth", result);
     return next();
   });
 
-  // Auth middleware for /mcp
+  // Auth + CSRF middleware for /mcp
   app.use("/mcp", async (c, next) => {
     const rt = resolveRuntime(c);
     await rt.ensureReady();
@@ -396,8 +609,10 @@ export function createApp<E extends object = Record<string, unknown>>(
       { envToken: rt.token, authDisabled: Boolean(rt.authDisabled) },
     );
     if (!result.authenticated) {
+      c.header("WWW-Authenticate", "Bearer");
       return c.json({ error: "Unauthorized" }, 401);
     }
+    enforceSessionCsrf(c, rt, result);
     c.set("auth", result);
     return next();
   });
@@ -414,18 +629,41 @@ export function createApp<E extends object = Record<string, unknown>>(
   });
 
   app.post("/api/auth/password", async (c) => {
+    const rt = resolveRuntime(c);
     const auth = requireSession(c);
     const body = ChangePasswordSchema.parse(await readJsonBody(c));
     if (!auth.userId) {
       throw new SlateError("Password change requires a logged-in user session", 403);
     }
-    await getAuthService(c).changePassword(
-      auth.userId,
-      body.currentPassword,
-      body.newPassword,
-      auth.sessionTokenHash,
-    );
-    return c.json({ ok: true });
+    const clientIp = extractClientIp(c, Boolean(rt.trustProxy)) ?? "unknown";
+    const ipKey = `pwd:ip:${clientIp}`;
+    const userKey = `pwd:ipuser:${clientIp}:${auth.userId}`;
+    if (
+      passwordUserRateLimiter.isBlocked([userKey]) ||
+      passwordIpRateLimiter.isBlocked([ipKey])
+    ) {
+      c.header("Retry-After", "900");
+      return c.json(
+        { error: "Too many failed password attempts. Please try again later." },
+        429,
+      );
+    }
+    try {
+      await getAuthService(c).changePassword(
+        auth.userId,
+        body.currentPassword,
+        body.newPassword,
+        auth.sessionTokenHash,
+      );
+      passwordUserRateLimiter.clear(userKey);
+      return c.json({ ok: true });
+    } catch (err) {
+      if (err instanceof SlateError && err.status === 400) {
+        passwordUserRateLimiter.recordFailure([userKey]);
+        passwordIpRateLimiter.recordFailure([ipKey]);
+      }
+      throw err;
+    }
   });
 
   app.get("/api/keys", async (c) => {
@@ -469,9 +707,16 @@ export function createApp<E extends object = Record<string, unknown>>(
   app.get("/api/tasks", async (c) => {
     const filter = parseTaskFilterFromQuery(c);
     const compact = parseBoolParam(c.req.query("compact"));
+    const limit = parseOptionalIntParam(
+      "limit",
+      c.req.query("limit"),
+      1,
+      MAX_TASK_LIST_LIMIT,
+    );
+    const offset = parseOptionalIntParam("offset", c.req.query("offset"), 0);
     const result = compact
-      ? await getService(c).listTasks(filter, { compact: true })
-      : await getService(c).listTasks(filter, { compact: false });
+      ? await getService(c).listTasks(filter, { compact: true, limit, offset })
+      : await getService(c).listTasks(filter, { compact: false, limit, offset });
     return c.json(result);
   });
 
@@ -496,6 +741,7 @@ export function createApp<E extends object = Record<string, unknown>>(
   });
 
   app.delete("/api/tasks/:code", async (c) => {
+    requireSession(c);
     await getService(c).deleteTask(c.req.param("code"));
     return c.json({ ok: true });
   });
@@ -508,6 +754,7 @@ export function createApp<E extends object = Record<string, unknown>>(
   });
 
   app.delete("/api/tasks/:code/notes/:noteId", async (c) => {
+    requireSession(c);
     await getService(c).deleteNote(c.req.param("code"), c.req.param("noteId"));
     return c.json({ ok: true });
   });
@@ -517,7 +764,7 @@ export function createApp<E extends object = Record<string, unknown>>(
     const filter: TaskFilter = {
       projectId: parseCsvParam(c.req.query("projectId")),
       tags: parseTagQuery(c),
-      type: parseEnumCsv(c.req.query("type"), TASK_TYPES),
+      type: parseStrictEnumCsv("type", c.req.query("type"), TASK_TYPES),
       epic: parseCsvParam(c.req.query("epic")),
       q: c.req.query("q") || undefined,
     };
@@ -538,6 +785,7 @@ export function createApp<E extends object = Record<string, unknown>>(
   });
 
   app.delete("/api/views/:id", async (c) => {
+    requireSession(c);
     await getService(c).deleteView(c.req.param("id"));
     return c.json({ ok: true });
   });
@@ -575,6 +823,7 @@ export function createApp<E extends object = Record<string, unknown>>(
   });
 
   app.get("/mcp", (c) => {
+    c.header("Allow", "POST, DELETE, OPTIONS");
     return c.json(
       { error: "Method Not Allowed. Send JSON-RPC 2.0 requests via POST /mcp." },
       405,

@@ -17,9 +17,9 @@ wlp login list --json
 ```
 
 If `configured` is `false` or commands exit with code `3`:
-- Add one or more server instances (persisted with `0600` perms at `~/.config/wlp/config.json`; trailing `/mcp` or `/api` in `--url` is stripped automatically; `--name` defaults to `host[:port]` when omitted):
+- Add one or more server instances (verifies connectivity and auth before persisting with `0600` perms at `~/.config/wlp/config.json`; pass `--no-verify` for offline setup; trailing `/mcp` or `/api` in `--url` is stripped automatically; `--name` defaults to `host[:port]` when omitted):
   ```bash
-  wlp login add --url https://<your-host> --key <api_key> [--name <name>] [--default]
+  wlp login add --url https://<your-host> --key <api_key> [--name <name>] [--default] [--no-verify]
   ```
 - Manage multiple instances (Gitea CLI style; `logins` is an alias for `login`):
   ```bash
@@ -30,7 +30,7 @@ If `configured` is `false` or commands exit with code `3`:
   wlp task list -l <name> --bucket ready
   ```
 - Or provide CI/ephemeral credentials via environment variables (`WLP_URL`, `WLP_API_KEY`, optional `WLP_PROFILE`) or per-command flags (`--url`, `--key`, `-l`/`--login`).
-- Precedence: `--url`/`--key` flags > `WLP_URL`/`WLP_API_KEY` env > `-l`/`--login` (or default login) in `~/.config/wlp/config.json`.
+- Precedence: `--url`/`--key` flags > explicit `-l`/`--login` flag > `WLP_URL`/`WLP_API_KEY` env > default login in `~/.config/wlp/config.json`.
 - Legacy aliases `wlp config init`, `wlp config status`, `wlp config use`, and `--profile` remain supported.
 
 For exact flags and enums on any command, introspect directly instead of guessing:
@@ -45,9 +45,9 @@ wlp schema task.add
 
 Minimize token usage by reading top-down:
 
-1. **Discover projects (if unknown)**: `wlp project list` to learn valid `projectId` values.
-2. **Board overview first**: `wlp digest [--project <id>]` gives bucket counts, active quadrant counts, blocked count, and the top recommended unblocked `ready` task.
-3. **Filtered compact list**: `wlp task list` sends `compact=1` by default (omits `detailMd`). Narrow with `--project`, `--bucket`, `--quadrant`, `--priority`, `--unblocked`, `--tag`, `--epic`, `--q`, `--limit N`.
+1. **Discover or create projects**: `wlp project list` to learn valid `projectId` values, or `wlp project add --name "<name>" [--prefix <P>] [--color <#hex>]` to create one.
+2. **Board overview first**: `wlp digest [--project <id>]` gives bucket counts, active quadrant counts, blocked count, and the top recommended unblocked `ready` task summary.
+3. **Filtered compact list**: `wlp task list` sends `compact=1` by default (omits `detailMd`). Narrow and paginate with `--project`, `--bucket`, `--quadrant`, `--priority`, `--unblocked`, `--tag`, `--epic`, `--q`, `--limit N`, `--offset N`.
 4. **Full detail only on target items**: `wlp task get <code>` fetches `detailMd` and timestamped `notes`.
 
 ## 3. Domain Semantics Reference
@@ -86,6 +86,11 @@ When a task is blocked, set `--bucket watch` and record concrete blockers in `--
 - **Archive is separate from status**: `wlp task archive <code>` hides a task from default queries (`--archived exclude`).
 - **Cancelling work**: Archiving an incomplete task (`bucket != done`) represents **cancelled** work. Use `wlp task restore <code>` to bring it back.
 - **No permanent delete**: Permanent deletion is intentionally forbidden in `wlp` (including `wlp api DELETE`). Only a human can permanently delete items in the web UI.
+
+### Editing Tasks (`wlp task edit`)
+
+- `wlp task edit <code>` sends only the flags you explicitly pass.
+- **Important — list flags replace rather than append**: Passing `--tags`, `--depends`, or `--ref` **replaces the entire list** on the task (passing `""` clears it). If you want to add or remove a single tag, dependency, or reference without losing existing ones, run `wlp task get <code>` first and pass the full desired list.
 
 ### Progress Notes vs. Detail Markdown
 
@@ -156,10 +161,10 @@ EOF
 
 ### Safe Dry-Run & Escape Hatch
 
-Every API command supports `--dry-run` (prints `method`, `url`, `query`, `body` with `Authorization` redacted without sending traffic):
+Every API command supports `--dry-run` (prints `method`, `url`, `query`, `body` with `Authorization` redacted without sending traffic); local-only commands (`login default`, `login delete`, `login list`, `config use`, `schema`, `version`) reject `--dry-run` with exit code `2`:
 
 ```bash
 wlp task edit T-015 --depends "" --bucket ready --dry-run
-wlp api GET /api/views --dry-run
+wlp api GET /api/tasks --params bucket=ready,in_progress --params compact=1 --dry-run
 wlp api POST /api/views --data '{"name":"Q1 Bugs","filters":{"quadrant":["Q1"],"type":["bug"]}}' --dry-run
 ```

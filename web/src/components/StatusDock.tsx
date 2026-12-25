@@ -26,7 +26,7 @@ export function StatusDock({
     <div
       role="toolbar"
       aria-label="状态停靠栏"
-      className="grid h-11 w-full shrink-0 grid-cols-5 divide-x divide-neutral-200/70 border-t border-neutral-200/70 bg-white select-none"
+      className="grid h-11 w-full shrink-0 grid-cols-5 divide-x divide-line border-t border-line bg-surface select-none"
     >
       {BUCKETS.map((bucket) => {
         const meta = BUCKET_META[bucket];
@@ -45,12 +45,12 @@ export function StatusDock({
               isDone ? onToggleShowDone() : onToggleBucketHighlight(bucket)
             }
             className={cn(
-              "flex h-full w-full items-center justify-center gap-2 px-2 text-[12px] font-medium transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-neutral-400",
+              "flex h-full w-full items-center justify-center gap-2 px-2 text-[12px] font-medium transition-colors duration-150 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-fg-muted",
               isDragOver
-                ? "bg-neutral-100 text-neutral-950"
+                ? "bg-surface-hover text-fg"
                 : isActive
-                  ? "bg-neutral-100/80 text-neutral-950"
-                  : "text-neutral-500 hover:bg-neutral-50 hover:text-neutral-900"
+                  ? "bg-surface-hover/85 text-fg"
+                  : "text-fg-muted hover:bg-surface-secondary hover:text-fg"
             )}
           >
             <StatusGlyph
@@ -62,7 +62,7 @@ export function StatusDock({
               )}
             />
             <span className="hidden sm:inline truncate">{meta.label}</span>
-            <span className="font-mono text-[11.5px] text-neutral-400 tabular-nums">
+            <span className="font-mono text-[11.5px] text-fg-muted tabular-nums">
               {count}
             </span>
           </button>

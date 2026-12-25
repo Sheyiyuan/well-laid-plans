@@ -76,10 +76,10 @@ const QUADRANT_CONFIG: Record<Quadrant, QuadrantMeta> = {
 };
 
 const TYPE_GLYPH_COLOR: Record<Task["type"], string> = {
-  feature: "text-sky-500/80",
-  bug: "text-rose-500/85",
-  debt: "text-emerald-500/85",
-  decision: "text-violet-500/80",
+  feature: "text-type-feature",
+  bug: "text-type-bug",
+  debt: "text-type-debt",
+  decision: "text-type-decision",
 };
 
 const TYPE_LEGEND: Array<{ type: Task["type"]; label: string }> = [
@@ -337,6 +337,18 @@ export function MatrixView({
     let latestX = point.x;
     let latestY = point.y;
     let latestDockBucket: Bucket | null = null;
+    let rafId: number | null = null;
+
+    function flushDragFrame() {
+      rafId = null;
+      setDragState({
+        code: point.task.code,
+        xPct: latestX,
+        yPct: latestY,
+        moved: true,
+        overDockBucket: latestDockBucket,
+      });
+    }
 
     function onMove(ev: PointerEvent) {
       const rect = canvasRef.current?.getBoundingClientRect();
@@ -354,22 +366,27 @@ export function MatrixView({
       latestY = clamp(((ev.clientY - rect.top) / rect.height) * 100, 3, 97);
       latestDockBucket = hitTestDock(ev.clientX, ev.clientY);
 
-      setDragState({
-        code: point.task.code,
-        xPct: latestX,
-        yPct: latestY,
-        moved: true,
-        overDockBucket: latestDockBucket,
-      });
+      if (rafId === null) {
+        rafId = window.requestAnimationFrame(flushDragFrame);
+      }
     }
 
     function cleanup() {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
-      window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("pointercancel", onCancel);
       if (dragCleanupRef.current === cleanup) {
         dragCleanupRef.current = null;
       }
+    }
+
+    function onCancel() {
+      cleanup();
+      setDragState(null);
     }
 
     function onUp() {
@@ -407,7 +424,7 @@ export function MatrixView({
     dragCleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
-    window.addEventListener("pointercancel", onUp);
+    window.addEventListener("pointercancel", onCancel);
   }
 
   function handleToggleBucketHighlight(bucket: Bucket) {
@@ -438,7 +455,7 @@ export function MatrixView({
   const activeListTasks = listQuadrant ? grouped[listQuadrant] : [];
 
   return (
-    <div className="flex flex-1 min-h-0 flex-col bg-white">
+    <div className="flex flex-1 min-h-0 flex-col bg-surface">
       {/* Type color legend (click to highlight) */}
       <div className="flex shrink-0 items-center justify-end gap-0.5 px-3 pt-2 sm:px-6">
         {TYPE_LEGEND.map(({ type, label }) => {
@@ -463,8 +480,8 @@ export function MatrixView({
               className={cn(
                 "inline-flex h-6 items-center gap-1.5 rounded-md px-2 text-[11.5px] font-medium transition-colors duration-100 cursor-pointer whitespace-nowrap",
                 active
-                  ? "bg-neutral-100 text-neutral-950"
-                  : "text-neutral-500 hover:bg-neutral-50 hover:text-neutral-900"
+                  ? "bg-surface-hover text-fg"
+                  : "text-fg-muted hover:bg-surface-secondary hover:text-fg"
               )}
             >
               <span
@@ -474,7 +491,7 @@ export function MatrixView({
                 )}
               />
               <span>{label}</span>
-              <span className="font-mono text-[10.5px] text-neutral-400 tabular-nums">
+              <span className="font-mono text-[10.5px] text-fg-muted tabular-nums">
                 {count}
               </span>
             </button>
@@ -487,7 +504,7 @@ export function MatrixView({
         <div
           ref={canvasRef}
           onClick={() => setSelectedCode(null)}
-          className="relative h-full min-h-[344px] w-full bg-white select-none"
+          className="relative h-full min-h-[344px] w-full bg-surface select-none"
         >
           {/* 4 Interactive Quadrant Zones (right-click -> list dialog) */}
           {(["Q2", "Q1", "Q4", "Q3"] as Quadrant[]).map((q) => {
@@ -508,7 +525,7 @@ export function MatrixView({
                   "absolute h-1/2 w-1/2 transition-colors duration-150",
                   isTop ? "top-0" : "top-1/2",
                   isLeft ? "left-0" : "left-1/2",
-                  isDragTarget && "bg-neutral-100/60"
+                  isDragTarget && "bg-surface-secondary/75"
                 )}
               >
                 {/* Outer-corner quadrant badge (clickable for mobile/trackpad) */}
@@ -519,7 +536,7 @@ export function MatrixView({
                     setListQuadrant(q);
                   }}
                   className={cn(
-                    "absolute z-10 inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors hover:bg-neutral-100 cursor-pointer",
+                    "absolute z-10 inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors hover:bg-surface-hover cursor-pointer",
                     isTop ? "top-2" : "bottom-2",
                     isLeft ? "left-2.5" : "right-2.5"
                   )}
@@ -527,15 +544,15 @@ export function MatrixView({
                   <span
                     className={cn(
                       "font-mono",
-                      meta.primary ? "text-neutral-800" : "text-neutral-400"
+                      meta.primary ? "text-fg" : "text-fg-muted"
                     )}
                   >
                     {meta.roman}
                   </span>
-                  <span className="hidden sm:inline text-neutral-400">
+                  <span className="hidden sm:inline text-fg-muted">
                     {meta.label}
                   </span>
-                  <span className="font-mono text-neutral-400 tabular-nums">
+                  <span className="font-mono text-fg-muted tabular-nums">
                     {count}
                   </span>
                 </button>
@@ -544,35 +561,35 @@ export function MatrixView({
           })}
 
           {/* Subtle 4x4 sub-grid hairlines */}
-          <div className="pointer-events-none absolute inset-y-0 left-1/4 w-px bg-neutral-100/80" />
-          <div className="pointer-events-none absolute inset-y-0 left-3/4 w-px bg-neutral-100/80" />
-          <div className="pointer-events-none absolute inset-x-0 top-1/4 h-px bg-neutral-100/80" />
-          <div className="pointer-events-none absolute inset-x-0 top-3/4 h-px bg-neutral-100/80" />
+          <div className="pointer-events-none absolute inset-y-0 left-1/4 w-px bg-matrix-subgrid" />
+          <div className="pointer-events-none absolute inset-y-0 left-3/4 w-px bg-matrix-subgrid" />
+          <div className="pointer-events-none absolute inset-x-0 top-1/4 h-px bg-matrix-subgrid" />
+          <div className="pointer-events-none absolute inset-x-0 top-3/4 h-px bg-matrix-subgrid" />
 
           {/* Standard Mathematical Cartesian Axes with Arrowheads */}
           {/* Y-axis (Importance) */}
-          <div className="pointer-events-none absolute bottom-0 top-1.5 left-1/2 -translate-x-1/2 w-px bg-neutral-300" />
+          <div className="pointer-events-none absolute bottom-0 top-1.5 left-1/2 -translate-x-1/2 w-px bg-matrix-axis" />
           <svg
             aria-hidden="true"
             viewBox="0 0 10 10"
-            className="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 h-2.5 w-2.5 text-neutral-400"
+            className="pointer-events-none absolute top-0 left-1/2 -translate-x-1/2 h-2.5 w-2.5 text-matrix-axis"
           >
             <polygon points="5,0 9.5,8.5 5,6.8 0.5,8.5" fill="currentColor" />
           </svg>
-          <span className="pointer-events-none absolute top-0 left-[calc(50%+10px)] text-[11px] font-medium leading-none text-neutral-400 select-none">
+          <span className="pointer-events-none absolute top-0 left-[calc(50%+10px)] text-[11px] font-medium leading-none text-fg-muted select-none">
             重要度
           </span>
 
           {/* X-axis (Urgency) */}
-          <div className="pointer-events-none absolute left-0 right-1.5 top-1/2 -translate-y-1/2 h-px bg-neutral-300" />
+          <div className="pointer-events-none absolute left-0 right-1.5 top-1/2 -translate-y-1/2 h-px bg-matrix-axis" />
           <svg
             aria-hidden="true"
             viewBox="0 0 10 10"
-            className="pointer-events-none absolute right-0 top-1/2 -translate-y-1/2 h-2.5 w-2.5 text-neutral-400"
+            className="pointer-events-none absolute right-0 top-1/2 -translate-y-1/2 h-2.5 w-2.5 text-matrix-axis"
           >
             <polygon points="10,5 1.5,0.5 3.2,5 1.5,9.5" fill="currentColor" />
           </svg>
-          <span className="pointer-events-none absolute right-1 bottom-[calc(50%+9px)] text-[11px] font-medium leading-none text-neutral-400 select-none">
+          <span className="pointer-events-none absolute right-1 bottom-[calc(50%+9px)] text-[11px] font-medium leading-none text-fg-muted select-none">
             紧急度
           </span>
 
@@ -593,11 +610,11 @@ export function MatrixView({
                 : task.bucket;
             const isDone = displayBucket === "done";
             const colorClass = isDone
-              ? "text-neutral-300"
-              : (TYPE_GLYPH_COLOR[task.type] ?? "text-neutral-500");
+              ? "text-fg-subtle"
+              : (TYPE_GLYPH_COLOR[task.type] ?? "text-fg-muted");
 
             const activeShadow = isActive
-              ? "0 0 0 4px rgba(23, 23, 23, 0.08)"
+              ? "0 0 0 4px var(--wlp-point-halo)"
               : undefined;
 
             const isDimmed =
@@ -624,7 +641,7 @@ export function MatrixView({
               >
                 {/* Live Drag Pill */}
                 {showDragPill && (
-                  <div className="pointer-events-none absolute bottom-full left-1/2 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded bg-neutral-900 px-1.5 py-0.5 font-mono text-[10px] font-medium text-white shadow-sm">
+                  <div className="pointer-events-none absolute bottom-full left-1/2 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded border border-line bg-tooltip px-1.5 py-0.5 font-mono text-[10px] font-medium text-tooltip-foreground shadow-[var(--wlp-shadow-xs)]">
                     {dragState.overDockBucket
                       ? `${task.code} → ${BUCKET_META[dragState.overDockBucket].label}`
                       : dragTargetPriority && dragTargetUrgency
@@ -664,7 +681,7 @@ export function MatrixView({
                     setListQuadrant(point.quadrant);
                   }}
                   className={cn(
-                    "relative flex h-6 w-6 items-center justify-center rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-neutral-400 cursor-grab active:cursor-grabbing transition-opacity duration-200",
+                    "relative flex h-6 w-6 touch-none items-center justify-center rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted cursor-grab active:cursor-grabbing transition-opacity duration-200",
                     isDimmed
                       ? "opacity-20"
                       : isDone && !isActive
@@ -681,6 +698,8 @@ export function MatrixView({
                     }
                     className={cn(
                       "transition-transform duration-200",
+                      (displayBucket === "ready" || displayBucket === "watch") &&
+                        "bg-surface",
                       isActive && "scale-135"
                     )}
                   />
@@ -700,10 +719,10 @@ export function MatrixView({
                   ? { bottom: `calc(${100 - floatPoint.y}% - 12px)` }
                   : { top: `calc(${floatPoint.y}% - 12px)` }),
               }}
-              className="pointer-events-none absolute z-50 w-[236px] sm:w-[272px] rounded-lg border border-neutral-200/80 bg-white/95 backdrop-blur-sm px-3.5 py-2.5 shadow-[0_8px_24px_rgba(0,0,0,0.08)]"
+              className="pointer-events-none absolute z-50 w-[236px] sm:w-[272px] rounded-lg border border-line-strong bg-surface-elevated/95 backdrop-blur-sm px-3.5 py-2.5 shadow-[var(--wlp-shadow-sm)]"
             >
               <div className="flex items-center gap-1.5 text-[11.5px]">
-                <span className="font-mono text-neutral-400 shrink-0">
+                <span className="font-mono text-fg-muted shrink-0">
                   {floatPoint.task.code}
                 </span>
                 <TaskTypeIcon
@@ -711,11 +730,11 @@ export function MatrixView({
                   className="h-3 w-3 shrink-0"
                 />
                 {floatPoint.task.isBlocked && (
-                  <Lock className="h-3 w-3 shrink-0 text-rose-500/80" />
+                  <Lock className="h-3 w-3 shrink-0 text-danger" />
                 )}
               </div>
 
-              <div className="mt-1 line-clamp-2 text-[13px] font-medium leading-snug text-neutral-950">
+              <div className="mt-1 line-clamp-2 text-[13px] font-medium leading-snug text-fg">
                 {floatPoint.task.title}
               </div>
 
@@ -726,7 +745,7 @@ export function MatrixView({
               </div>
 
               {floatPoint.task.nextAction && (
-                <div className="mt-1.5 truncate border-t border-neutral-100 pt-1.5 text-[11.5px] text-neutral-500">
+                <div className="mt-1.5 truncate border-t border-line pt-1.5 text-[11.5px] text-fg-muted">
                   {floatPoint.task.nextAction}
                 </div>
               )}
@@ -757,21 +776,21 @@ export function MatrixView({
         <DialogContent className="max-w-[560px] p-0 overflow-hidden">
           {activeListMeta && (
             <>
-              <DialogHeader className="border-b border-neutral-200/70 px-5 py-3.5 pr-12">
+              <DialogHeader className="border-b border-line px-5 py-3.5 pr-12">
                 <DialogTitle className="flex items-center gap-2 text-[14px] font-semibold">
-                  <span className="font-mono text-neutral-400">
+                  <span className="font-mono text-fg-muted">
                     {activeListMeta.roman}
                   </span>
                   <span>{activeListMeta.label}</span>
-                  <span className="font-mono text-[12px] font-normal text-neutral-400 tabular-nums">
+                  <span className="font-mono text-[12px] font-normal text-fg-muted tabular-nums">
                     {activeListTasks.length}
                   </span>
                 </DialogTitle>
               </DialogHeader>
 
-              <div className="max-h-[60vh] overflow-y-auto divide-y divide-neutral-100">
+              <div className="max-h-[60vh] overflow-y-auto divide-y divide-line">
                 {activeListTasks.length === 0 ? (
-                  <div className="py-12 text-center text-xs text-neutral-300">
+                  <div className="py-12 text-center text-xs text-fg-subtle">
                     —
                   </div>
                 ) : (
@@ -787,7 +806,7 @@ export function MatrixView({
                           onSelectTask(task);
                         }}
                         className={cn(
-                          "flex w-full items-center justify-between gap-3 px-5 py-2.5 text-left transition-colors hover:bg-neutral-50 cursor-pointer",
+                          "flex w-full items-center justify-between gap-3 px-5 py-2.5 text-left transition-colors hover:bg-surface-hover cursor-pointer",
                           isDone && "opacity-55"
                         )}
                       >
@@ -800,16 +819,16 @@ export function MatrixView({
                               }}
                             />
                           )}
-                          <span className="font-mono text-[11.5px] text-neutral-400 shrink-0">
+                          <span className="font-mono text-[11.5px] text-fg-muted shrink-0">
                             {task.code}
                           </span>
                           {task.isBlocked && (
-                            <Lock className="h-3 w-3 shrink-0 text-rose-500/80" />
+                            <Lock className="h-3 w-3 shrink-0 text-danger" />
                           )}
                           <span
                             className={cn(
-                              "truncate text-[13px] font-medium text-neutral-900",
-                              isDone && "line-through text-neutral-400"
+                              "truncate text-[13px] font-medium text-fg",
+                              isDone && "line-through text-fg-muted"
                             )}
                           >
                             {task.title}

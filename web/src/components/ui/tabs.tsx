@@ -14,7 +14,7 @@ function TabsList({
     <TabsPrimitive.List
       data-slot="tabs-list"
       className={cn(
-        "inline-flex h-7 items-center justify-center rounded-md bg-neutral-100/80 p-0.5 text-neutral-500",
+        "inline-flex h-7 items-center justify-center rounded-md bg-surface-secondary p-0.5 text-fg-muted",
         className
       )}
       {...props}
@@ -30,7 +30,7 @@ function TabsTrigger({
     <TabsPrimitive.Trigger
       data-slot="tabs-trigger"
       className={cn(
-        "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[5px] px-2 py-0.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 cursor-pointer data-[state=active]:bg-white data-[state=active]:text-neutral-950 data-[state=active]:shadow-[0_1px_2px_rgba(0,0,0,0.06)]",
+        "inline-flex items-center justify-center gap-1.5 whitespace-nowrap rounded-[5px] px-2 py-0.5 text-xs font-medium transition-colors duration-150 focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 cursor-pointer data-[state=active]:bg-surface-elevated data-[state=active]:text-fg data-[state=active]:shadow-[var(--wlp-shadow-xs)]",
         className
       )}
       {...props}

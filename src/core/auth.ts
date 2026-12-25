@@ -279,11 +279,26 @@ export class LoginRateLimiter {
   recordFailure(keys: readonly string[], nowMs = Date.now()): void {
     if (this.buckets.size >= this.maxTrackedKeys) {
       const cutoff = nowMs - this.windowMs;
+      // 1. Evict all expired entries first.
       for (const [k, timestamps] of this.buckets) {
         if (timestamps.every((ts) => ts <= cutoff)) {
           this.buckets.delete(k);
         }
       }
+      // 2. If still over capacity, evict oldest non-blocked entries before touching blocked ones.
+      if (this.buckets.size >= this.maxTrackedKeys) {
+        for (const [k, timestamps] of this.buckets) {
+          if (this.buckets.size < this.maxTrackedKeys) break;
+          const activeCount = timestamps.reduce(
+            (acc, ts) => (ts > cutoff ? acc + 1 : acc),
+            0,
+          );
+          if (activeCount < this.maxAttempts) {
+            this.buckets.delete(k);
+          }
+        }
+      }
+      // 3. Final fallback if every tracked entry is actively blocked.
       while (this.buckets.size >= this.maxTrackedKeys) {
         const oldestKey = this.buckets.keys().next().value;
         if (oldestKey === undefined) break;
@@ -457,7 +472,8 @@ export class AuthService {
       };
     }
 
-    const bearer = extractBearerToken(authHeader);
+    const trimmedAuth = authHeader?.trim();
+    const bearer = extractBearerToken(trimmedAuth);
     if (bearer) {
       const expectedEnvToken = opts.envToken?.trim();
       if (expectedEnvToken && timingSafeEqual(bearer, expectedEnvToken)) {
@@ -493,6 +509,20 @@ export class AuthService {
           authMethod: "api_key",
         };
       }
+
+      // Fail closed when an explicit Bearer credential is invalid rather than
+      // silently falling back to a browser session cookie.
+      return {
+        authenticated: false,
+        authDisabled: false,
+      };
+    }
+
+    if (trimmedAuth) {
+      return {
+        authenticated: false,
+        authDisabled: false,
+      };
     }
 
     const cookieToken = parseCookie(cookieHeader, SESSION_COOKIE_NAME);

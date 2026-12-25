@@ -32,14 +32,14 @@ export function StatusGlyph({
         aria-hidden="true"
         style={{ width: doneSize, height: doneSize, ...style }}
         className={cn(
-          "inline-block shrink-0 rounded-full bg-neutral-300 align-middle",
+          "inline-block shrink-0 rounded-full bg-fg-subtle align-middle",
           className
         )}
       />
     );
   }
 
-  const tone = colorClass ?? "text-neutral-700";
+  const tone = colorClass ?? "text-fg-secondary";
 
   if (bucket === "needs_decision") {
     const diamondSize = Math.max(Math.round(size * 0.8), 7);
@@ -62,7 +62,7 @@ export function StatusGlyph({
         aria-hidden="true"
         style={{ width: size, height: size, ...style }}
         className={cn(
-          "inline-block shrink-0 rounded-full border-[2px] border-current bg-white align-middle",
+          "inline-block shrink-0 rounded-full border-[2px] border-current bg-transparent align-middle",
           tone,
           className
         )}
@@ -76,7 +76,7 @@ export function StatusGlyph({
         aria-hidden="true"
         style={{ width: size, height: size, ...style }}
         className={cn(
-          "inline-block shrink-0 rounded-full border-[1.75px] border-dashed border-current bg-white align-middle",
+          "inline-block shrink-0 rounded-full border-[1.75px] border-dashed border-current bg-transparent align-middle",
           tone,
           className
         )}
@@ -105,7 +105,7 @@ export function TaskTypeIcon({
   type: TaskType;
   className?: string;
 }) {
-  const color = TASK_TYPE_META[type]?.color ?? "text-neutral-400";
+  const color = TASK_TYPE_META[type]?.color ?? "text-fg-muted";
   const cls = cn("h-3.5 w-3.5 shrink-0", color, className);
   switch (type) {
     case "bug":

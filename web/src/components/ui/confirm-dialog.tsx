@@ -37,11 +37,11 @@ export function ConfirmDialog({
     <Dialog open={open} onOpenChange={(next) => !next && !busy && onCancel()}>
       <DialogContent hideClose className="max-w-[380px] gap-4 p-5">
         <DialogHeader className="gap-1.5">
-          <DialogTitle className="text-[15px] font-semibold text-neutral-950">
+          <DialogTitle className="text-[15px] font-semibold text-fg">
             {title}
           </DialogTitle>
           {detail ? (
-            <DialogDescription className="text-[12.5px] leading-relaxed text-neutral-500">
+            <DialogDescription className="text-[12.5px] leading-relaxed text-fg-muted">
               {detail}
             </DialogDescription>
           ) : (
@@ -61,9 +61,9 @@ export function ConfirmDialog({
           </Button>
           <Button
             type="button"
+            variant="destructive"
             disabled={busy}
             onClick={onConfirm}
-            className="bg-rose-600 text-white hover:bg-rose-700"
           >
             {confirmText}
           </Button>

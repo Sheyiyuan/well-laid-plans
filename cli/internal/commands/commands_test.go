@@ -642,3 +642,164 @@ func TestLoginMultiInstanceLifecycle(t *testing.T) {
 		t.Fatalf("expected exit 3 after deleting all logins, got code=%d raw=%s", code, raw)
 	}
 }
+
+func TestDryRunRejectedOnLocalCommands(t *testing.T) {
+	cfgPath := isolateConfig(t)
+	if err := config.Save(cfgPath, &config.FileConfig{
+		ActiveProfile: "work",
+		Profiles: map[string]config.Profile{
+			"work": {URL: "https://work.example.com", APIKey: "wlp_work_1234"},
+			"home": {URL: "https://home.example.com", APIKey: "wlp_home_5678"},
+		},
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	cases := [][]string{
+		{"login", "delete", "work", "--dry-run"},
+		{"login", "default", "home", "--dry-run"},
+		{"login", "list", "--dry-run"},
+		{"config", "use", "home", "--dry-run"},
+		{"schema", "--dry-run"},
+		{"version", "--dry-run"},
+	}
+	for _, args := range cases {
+		code, env, raw := runCLI(t, "", args...)
+		if code != output.ExitUsage || env.OK {
+			t.Fatalf("expected ExitUsage for %v, got code=%d raw=%s", args, code, raw)
+		}
+	}
+
+	// Verify local config was NOT mutated
+	cfg, exists, err := config.Load(cfgPath)
+	if err != nil || !exists {
+		t.Fatalf("reload config: exists=%v err=%v", exists, err)
+	}
+	if cfg.ActiveProfile != "work" || len(cfg.Profiles) != 2 {
+		t.Fatalf("config was unexpectedly mutated during --dry-run: %+v", cfg)
+	}
+}
+
+func TestLoginFlagPrecedenceAndUnknownError(t *testing.T) {
+	cfgPath := isolateConfig(t)
+
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"projects":[]}`))
+	}))
+	defer srv.Close()
+
+	if err := config.Save(cfgPath, &config.FileConfig{
+		ActiveProfile: "work",
+		Profiles: map[string]config.Profile{
+			"work": {URL: srv.URL, APIKey: "wlp_work_key_9999"},
+		},
+	}); err != nil {
+		t.Fatalf("seed config: %v", err)
+	}
+
+	// Env vars point elsewhere, but explicit -l work must take precedence
+	t.Setenv("WLP_URL", "http://127.0.0.1:1")
+	t.Setenv("WLP_API_KEY", "wlp_env_wrong")
+
+	code, env, raw := runCLI(t, "", "-l", "work", "project", "list")
+	if code != output.ExitOK || !env.OK {
+		t.Fatalf("expected -l work to override env, got code=%d raw=%s", code, raw)
+	}
+	if gotAuth != "Bearer wlp_work_key_9999" {
+		t.Fatalf("expected work key, got %q", gotAuth)
+	}
+
+	// Unknown -l name must fail with usage error instead of falling back to env
+	code, env, raw = runCLI(t, "", "-l", "typo", "project", "list")
+	if code != output.ExitUsage || env.OK || !strings.Contains(raw, "typo") {
+		t.Fatalf("expected ExitUsage for unknown login, got code=%d raw=%s", code, raw)
+	}
+}
+
+func TestLoginAddVerifyBeforePersistAndNoVerify(t *testing.T) {
+	cfgPath := isolateConfig(t)
+
+	rejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"setupRequired":false,"authenticated":false,"authDisabled":false}`))
+	}))
+	defer rejectSrv.Close()
+
+	// Rejected API key returns ExitAuth and does NOT write config file
+	code, env, raw := runCLI(t, "", "login", "add", "--url", rejectSrv.URL, "--key", "wlp_bad_key", "--name", "bad")
+	if code != output.ExitAuth || env.OK {
+		t.Fatalf("expected ExitAuth on rejected key, got code=%d raw=%s", code, raw)
+	}
+	if cfg, exists, _ := config.Load(cfgPath); exists && len(cfg.Profiles) > 0 {
+		t.Fatalf("config should not be saved on auth failure: %+v", cfg)
+	}
+
+	// --no-verify allows saving offline without server check
+	code, env, raw = runCLI(t, "", "login", "add", "--url", rejectSrv.URL, "--key", "wlp_offline_key", "--name", "offline", "--no-verify")
+	if code != output.ExitOK || !env.OK || !strings.Contains(raw, `"verified":false`) {
+		t.Fatalf("expected --no-verify to succeed, got code=%d raw=%s", code, raw)
+	}
+	cfg, exists, err := config.Load(cfgPath)
+	if err != nil || !exists || cfg.Profiles["offline"].APIKey != "wlp_offline_key" {
+		t.Fatalf("expected offline login saved, got exists=%v err=%v cfg=%+v", exists, err, cfg)
+	}
+}
+
+func TestAPIParamsCommaValuesAndTaskListOffset(t *testing.T) {
+	isolateConfig(t)
+
+	var gotBucket, gotCompact, gotLimit, gotOffset string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBucket = r.URL.Query().Get("bucket")
+		gotCompact = r.URL.Query().Get("compact")
+		gotLimit = r.URL.Query().Get("limit")
+		gotOffset = r.URL.Query().Get("offset")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"tasks": [
+				{"id":"2","code":"T-002","projectId":"p1","title":"Two","bucket":"ready","type":"bug","priority":"P1","urgency":"soon","quadrant":"Q1"}
+			],
+			"total": 5,
+			"hasMore": true,
+			"tags": [],
+			"epics": []
+		}`))
+	}))
+	defer srv.Close()
+
+	// 1. wlp api --params bucket=ready,in_progress does NOT split on comma inside value
+	code, env, raw := runCLI(t, "",
+		"api", "GET", "/api/tasks",
+		"--params", "bucket=ready,in_progress",
+		"--params", "compact=1",
+		"--url", srv.URL,
+		"--key", "k1",
+	)
+	if code != output.ExitOK || !env.OK {
+		t.Fatalf("api --params failed: code=%d raw=%s", code, raw)
+	}
+	if gotBucket != "ready,in_progress" || gotCompact != "1" {
+		t.Fatalf("expected bucket=ready,in_progress compact=1, got bucket=%q compact=%q", gotBucket, gotCompact)
+	}
+
+	// 2. wlp task list --limit 1 --offset 2 sends server-side limit & offset and preserves total/hasMore
+	code, env, raw = runCLI(t, "",
+		"task", "list",
+		"--limit", "1",
+		"--offset", "2",
+		"--url", srv.URL,
+		"--key", "k1",
+	)
+	if code != output.ExitOK || !env.OK {
+		t.Fatalf("task list --offset failed: code=%d raw=%s", code, raw)
+	}
+	if gotLimit != "1" || gotOffset != "2" {
+		t.Fatalf("expected limit=1 offset=2, got limit=%q offset=%q", gotLimit, gotOffset)
+	}
+	if !strings.Contains(raw, `"total":5`) || !strings.Contains(raw, `"hasMore":true`) {
+		t.Fatalf("expected server total=5 and hasMore=true, got %s", raw)
+	}
+}

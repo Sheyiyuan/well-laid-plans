@@ -13,6 +13,9 @@ import (
 
 const DefaultProfile = "default"
 
+// ErrProfileNotFound is returned when an explicitly requested login/profile name does not exist.
+var ErrProfileNotFound = errors.New("login not found")
+
 // Profile holds connection settings for a single Well-Laid Plans server.
 type Profile struct {
 	URL    string `json:"url"`
@@ -178,13 +181,26 @@ func Save(path string, cfg *FileConfig) error {
 	}
 	payload = append(payload, '\n')
 
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, payload, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("failed to create temp config file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := func() {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmpFile.Chmod(0o600); err != nil {
+		cleanupTmp()
+		return fmt.Errorf("failed to set permissions on config file: %w", err)
+	}
+	if _, err := tmpFile.Write(payload); err != nil {
+		cleanupTmp()
 		return fmt.Errorf("failed to write config file: %w", err)
 	}
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
+	if err := tmpFile.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return fmt.Errorf("failed to set permissions on config file: %w", err)
+		return fmt.Errorf("failed to close temp config file: %w", err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
@@ -194,7 +210,7 @@ func Save(path string, cfg *FileConfig) error {
 }
 
 // Resolve computes effective config following precedence:
-// --url / --key flags > WLP_URL / WLP_API_KEY env > ~/.config/wlp/config.json profile.
+// --url / --key flags > explicit -l/--login flag > WLP_URL / WLP_API_KEY env > default config profile.
 func Resolve(opts ResolveOptions) (*Effective, error) {
 	path, err := ConfigPath()
 	if err != nil {
@@ -205,58 +221,102 @@ func Resolve(opts ResolveOptions) (*Effective, error) {
 		return nil, err
 	}
 
+	profiles := make([]string, 0, len(fileCfg.Profiles))
+	for name := range fileCfg.Profiles {
+		profiles = append(profiles, name)
+	}
+	sort.Strings(profiles)
+
 	profileName := DefaultProfile
 	profileSource := "default"
 	if exists && strings.TrimSpace(fileCfg.ActiveProfile) != "" {
 		profileName = strings.TrimSpace(fileCfg.ActiveProfile)
 		profileSource = "file"
 	}
-	if envProfile := strings.TrimSpace(os.Getenv("WLP_PROFILE")); envProfile != "" {
+	envProfile := strings.TrimSpace(os.Getenv("WLP_PROFILE"))
+	if envProfile != "" {
 		profileName = envProfile
 		profileSource = "env"
 	}
-	if flagProfile := strings.TrimSpace(opts.Profile); flagProfile != "" {
+	flagProfile := strings.TrimSpace(opts.Profile)
+	if flagProfile != "" {
 		profileName = flagProfile
 		profileSource = "flag"
 	}
 
-	fileProfile := fileCfg.Profiles[profileName]
+	fileProfile, profileFound := fileCfg.Profiles[profileName]
+	if flagProfile != "" && !profileFound {
+		if len(profiles) == 0 {
+			return nil, fmt.Errorf("%w: %q (no logins configured in %s)", ErrProfileNotFound, flagProfile, path)
+		}
+		return nil, fmt.Errorf("%w: %q (available: %s)", ErrProfileNotFound, flagProfile, strings.Join(profiles, ", "))
+	}
+
+	envURL := NormalizeURL(os.Getenv("WLP_URL"))
+	envKey := strings.TrimSpace(os.Getenv("WLP_API_KEY"))
+	flagURL := NormalizeURL(opts.URL)
+	flagKey := strings.TrimSpace(opts.APIKey)
+
+	if flagProfile == "" && envProfile != "" && !profileFound && envURL == "" && flagURL == "" {
+		if len(profiles) == 0 {
+			return nil, fmt.Errorf("%w: %q from WLP_PROFILE (no logins configured in %s)", ErrProfileNotFound, envProfile, path)
+		}
+		return nil, fmt.Errorf("%w: %q from WLP_PROFILE (available: %s)", ErrProfileNotFound, envProfile, strings.Join(profiles, ", "))
+	}
 
 	effURL := ""
 	urlSource := "none"
-	if u := NormalizeURL(fileProfile.URL); u != "" {
-		effURL = u
-		urlSource = "file"
-	}
-	if u := NormalizeURL(os.Getenv("WLP_URL")); u != "" {
-		effURL = u
-		urlSource = "env"
-	}
-	if u := NormalizeURL(opts.URL); u != "" {
-		effURL = u
-		urlSource = "flag"
+	if flagProfile != "" {
+		// Explicit -l/--login takes precedence over WLP_URL env; only explicit --url overrides it.
+		if u := NormalizeURL(fileProfile.URL); u != "" {
+			effURL = u
+			urlSource = "file"
+		}
+		if flagURL != "" {
+			effURL = flagURL
+			urlSource = "flag"
+		}
+	} else {
+		if u := NormalizeURL(fileProfile.URL); u != "" {
+			effURL = u
+			urlSource = "file"
+		}
+		if envURL != "" {
+			effURL = envURL
+			urlSource = "env"
+		}
+		if flagURL != "" {
+			effURL = flagURL
+			urlSource = "flag"
+		}
 	}
 
 	effKey := ""
 	keySource := "none"
-	if k := strings.TrimSpace(fileProfile.APIKey); k != "" {
-		effKey = k
-		keySource = "file"
+	if flagProfile != "" {
+		// Explicit -l/--login takes precedence over WLP_API_KEY env; only explicit --key overrides it.
+		if k := strings.TrimSpace(fileProfile.APIKey); k != "" {
+			effKey = k
+			keySource = "file"
+		}
+		if flagKey != "" {
+			effKey = flagKey
+			keySource = "flag"
+		}
+	} else {
+		if k := strings.TrimSpace(fileProfile.APIKey); k != "" {
+			effKey = k
+			keySource = "file"
+		}
+		if envKey != "" {
+			effKey = envKey
+			keySource = "env"
+		}
+		if flagKey != "" {
+			effKey = flagKey
+			keySource = "flag"
+		}
 	}
-	if k := strings.TrimSpace(os.Getenv("WLP_API_KEY")); k != "" {
-		effKey = k
-		keySource = "env"
-	}
-	if k := strings.TrimSpace(opts.APIKey); k != "" {
-		effKey = k
-		keySource = "flag"
-	}
-
-	profiles := make([]string, 0, len(fileCfg.Profiles))
-	for name := range fileCfg.Profiles {
-		profiles = append(profiles, name)
-	}
-	sort.Strings(profiles)
 
 	return &Effective{
 		Profile:       profileName,

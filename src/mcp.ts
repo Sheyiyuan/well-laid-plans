@@ -24,6 +24,7 @@ import {
 
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"] as const;
 const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
+const MAX_JSONRPC_BATCH_SIZE = 50;
 
 interface JsonRpcRequest {
   jsonrpc: "2.0";
@@ -43,10 +44,18 @@ interface JsonRpcResponse {
   };
 }
 
+interface McpToolAnnotations {
+  readOnlyHint: boolean;
+  destructiveHint: boolean;
+  idempotentHint: boolean;
+  openWorldHint: boolean;
+}
+
 interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations: McpToolAnnotations;
 }
 
 const StringOrArray = z.union([z.string(), z.array(z.string())]).transform((v) =>
@@ -182,11 +191,17 @@ const MCP_TOOLS: McpToolDefinition[] = [
       properties: {},
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
   },
   {
     name: "create_project",
     description:
-      "Create a new project. If prefix is omitted, it is automatically derived from the first 3 ASCII letters of name (fallback 'PRJ').",
+      "Create a new project. If prefix is omitted, it is automatically derived from the first 3 ASCII letters of name (fallback 'PRJ') and disambiguated if needed.",
     inputSchema: {
       type: "object",
       properties: {
@@ -197,7 +212,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
         name: { type: "string", description: "Project display name." },
         prefix: {
           type: "string",
-          description: "Optional task code prefix (e.g. EC). Auto-derived if omitted.",
+          description: "Optional unique task code prefix (e.g. EC). Auto-derived if omitted.",
         },
         color: {
           type: "string",
@@ -207,11 +222,17 @@ const MCP_TOOLS: McpToolDefinition[] = [
       required: ["name"],
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
   },
   {
     name: "get_digest",
     description:
-      "Get task digest summary including bucket counts, active quadrant counts, blocked count, and the top recommended ready task. Excludes archived tasks.",
+      "Get task digest summary including bucket counts, active quadrant counts, blocked count, and the top recommended ready task summary. Excludes archived tasks.",
     inputSchema: {
       type: "object",
       properties: {
@@ -240,6 +261,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
         },
       },
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
   },
   {
@@ -319,6 +346,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
       },
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    },
   },
   {
     name: "get_task",
@@ -330,6 +363,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
       },
       required: ["code"],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
   },
   {
@@ -376,6 +415,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
       },
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
   },
   {
     name: "move_task",
@@ -392,6 +437,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
       required: ["code", "bucket"],
       additionalProperties: false,
     },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
   },
   {
     name: "append_note",
@@ -404,6 +455,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
       },
       required: ["code", "content"],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
     },
   },
   {
@@ -421,6 +478,12 @@ const MCP_TOOLS: McpToolDefinition[] = [
       },
       required: ["code"],
       additionalProperties: false,
+    },
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
     },
   },
 ];
@@ -443,7 +506,7 @@ function toolResult(payload: unknown, isError = false) {
     content: [
       {
         type: "text",
-        text: typeof payload === "string" ? payload : JSON.stringify(payload, null, 2),
+        text: typeof payload === "string" ? payload : JSON.stringify(payload),
       },
     ],
     ...(isError ? { isError: true } : {}),
@@ -507,14 +570,15 @@ async function callTool(
         };
         const limit = args.limit ?? 50;
         const offset = args.offset ?? 0;
-        const result = await service.listTasks(filter, { compact: true });
-        const total = result.tasks.length;
-        const sliced = result.tasks.slice(offset, offset + limit);
-        const hasMore = offset + sliced.length < total;
+        const result = await service.listTasks(filter, {
+          compact: true,
+          limit,
+          offset,
+        });
         return toolResult({
-          tasks: sliced,
-          total,
-          hasMore,
+          tasks: result.tasks,
+          total: result.total,
+          hasMore: result.hasMore,
           limit,
           offset,
           tags: result.tags,
@@ -532,11 +596,7 @@ async function callTool(
       case "upsert_task": {
         const args = UpsertTaskArgs.parse(argsObj);
         if (args.code) {
-          const existing = await service.getTask(args.code);
-          if (!existing) {
-            return toolResult({ error: `Task '${args.code}' not found` }, true);
-          }
-          const task = await service.updateTask(existing.task.code, {
+          const task = await service.updateTask(args.code, {
             projectId: args.projectId,
             title: args.title,
             bucket: args.bucket,
@@ -608,24 +668,40 @@ async function callTool(
   }
 }
 
+function isValidJsonRpcId(id: unknown): id is string | number | null {
+  return (
+    id === null ||
+    typeof id === "string" ||
+    (typeof id === "number" && Number.isFinite(id))
+  );
+}
+
 async function processJsonRpcMessage(
   msg: unknown,
   service: SlateService,
 ): Promise<JsonRpcResponse | null> {
-  if (!msg || typeof msg !== "object") {
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
     return jsonRpcError(null, -32600, "Invalid Request");
   }
 
   const req = msg as Partial<JsonRpcRequest>;
-  const id = req.id !== undefined ? req.id : null;
-  const isNotification = req.id === undefined;
-
-  if (req.jsonrpc !== "2.0" || typeof req.method !== "string") {
-    return isNotification ? null : jsonRpcError(id, -32600, "Invalid Request");
+  const hasId = "id" in req && req.id !== undefined;
+  if (hasId && !isValidJsonRpcId(req.id)) {
+    return jsonRpcError(null, -32600, "Invalid Request");
   }
+  const id: string | number | null = hasId ? (req.id as string | number | null) : null;
+
+  if (req.jsonrpc !== "2.0" || typeof req.method !== "string" || req.method.length === 0) {
+    return jsonRpcError(id, -32600, "Invalid Request");
+  }
+
+  const isNotification = !hasId;
 
   switch (req.method) {
     case "initialize": {
+      if (isNotification) {
+        return null;
+      }
       const requested =
         typeof req.params?.protocolVersion === "string"
           ? req.params.protocolVersion
@@ -663,6 +739,9 @@ async function processJsonRpcMessage(
     }
 
     case "tools/list": {
+      if (isNotification) {
+        return null;
+      }
       return {
         jsonrpc: "2.0",
         id,
@@ -675,9 +754,14 @@ async function processJsonRpcMessage(
     case "tools/call": {
       const toolName = req.params?.name;
       if (typeof toolName !== "string" || !toolName) {
-        return jsonRpcError(id, -32602, "Missing required parameter: name");
+        return isNotification
+          ? null
+          : jsonRpcError(id, -32602, "Missing required parameter: name");
       }
       const result = await callTool(service, toolName, req.params?.arguments);
+      if (isNotification) {
+        return null;
+      }
       return {
         jsonrpc: "2.0",
         id,
@@ -686,7 +770,7 @@ async function processJsonRpcMessage(
     }
 
     default: {
-      if (isNotification && req.method.startsWith("notifications/")) {
+      if (isNotification) {
         return null;
       }
       return jsonRpcError(id, -32601, `Method not found: ${req.method}`);
@@ -712,6 +796,16 @@ export async function handleMcpPost(
       return Response.json(jsonRpcError(null, -32600, "Invalid Request"), {
         status: 400,
       });
+    }
+    if (payload.length > MAX_JSONRPC_BATCH_SIZE) {
+      return Response.json(
+        jsonRpcError(
+          null,
+          -32600,
+          `Batch size exceeds maximum of ${MAX_JSONRPC_BATCH_SIZE}`,
+        ),
+        { status: 400 },
+      );
     }
     const responses: JsonRpcResponse[] = [];
     for (const item of payload) {

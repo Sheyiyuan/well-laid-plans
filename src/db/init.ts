@@ -1,5 +1,6 @@
 import { eq } from "drizzle-orm";
 import { ADMIN_USER_ID, hashPassword, type PasswordCryptoOptions } from "../core/auth.js";
+import { disambiguateProjectPrefix } from "../core/logic.js";
 import {
   projects,
   savedViews,
@@ -112,6 +113,47 @@ const SCHEMA_STATEMENTS: readonly string[] = [
 
 const initializedByKey = new WeakMap<object, Promise<void>>();
 
+async function ensureUniqueProjectPrefixIndex(executor: SqlExecutor): Promise<void> {
+  const existingIndex = await executor.query<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_projects_prefix'",
+  );
+  if (existingIndex.length > 0) {
+    return;
+  }
+
+  const rows = await executor.query<{ id: string; prefix: string }>(
+    "SELECT id, prefix FROM projects ORDER BY created_at ASC, id ASC",
+  );
+  const reserved = new Set<string>(
+    rows.map((r) => r.prefix.trim().toUpperCase() || "PRJ"),
+  );
+  const assigned = new Set<string>();
+  const updates: SqlStatement[] = [];
+  for (const row of rows) {
+    const normalized = row.prefix.trim().toUpperCase() || "PRJ";
+    let nextPrefix: string;
+    if (!assigned.has(normalized)) {
+      nextPrefix = normalized;
+    } else {
+      nextPrefix = disambiguateProjectPrefix(normalized, reserved);
+      reserved.add(nextPrefix);
+    }
+    assigned.add(nextPrefix);
+    if (nextPrefix !== row.prefix) {
+      updates.push({
+        sql: "UPDATE projects SET prefix = ? WHERE id = ?",
+        args: [nextPrefix, row.id],
+      });
+    }
+  }
+  if (updates.length > 0) {
+    await executor.batch(updates);
+  }
+  await executor.execute(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_prefix ON projects(prefix)",
+  );
+}
+
 export async function ensureSchema(
   executor: SqlExecutor,
   db?: SlateDb,
@@ -125,9 +167,7 @@ export async function ensureSchema(
   }
 
   const initPromise = (async () => {
-    for (const statement of SCHEMA_STATEMENTS) {
-      await executor.execute(statement);
-    }
+    await executor.batch(SCHEMA_STATEMENTS.map((sql) => ({ sql })));
     const taskColumns = await executor.query<{ name: string }>(
       "PRAGMA table_info(tasks)",
     );
@@ -137,6 +177,7 @@ export async function ensureSchema(
     await executor.execute(
       "CREATE INDEX IF NOT EXISTS idx_tasks_archived_at ON tasks(archived_at)",
     );
+    await ensureUniqueProjectPrefixIndex(executor);
     if (db) {
       await seedDemoDataIfEmpty(db, initialAuth?.seedDemo !== false);
       await seedInitialUserIfEmpty(db, initialAuth);

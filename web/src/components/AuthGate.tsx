@@ -53,15 +53,15 @@ export function AuthGate({ setupRequired, onSuccess }: AuthGateProps) {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-white px-4 text-[#111111]">
+    <div className="flex min-h-screen items-center justify-center bg-surface px-4 text-fg">
       <div className="w-full max-w-[320px] space-y-6">
         <div className="flex flex-col items-center gap-2 select-none">
           <BrandLogo className="h-8 w-8" />
-          <h1 className="text-[16px] font-semibold tracking-tight text-neutral-950">
+          <h1 className="text-[16px] font-semibold tracking-tight text-fg">
             计划妥当
           </h1>
           {setupRequired && (
-            <span className="text-[12px] font-medium text-neutral-400">
+            <span className="text-[12px] font-medium text-fg-muted">
               初始化管理员账号
             </span>
           )}
@@ -97,9 +97,9 @@ export function AuthGate({ setupRequired, onSuccess }: AuthGateProps) {
             />
           )}
 
-          {error && (
-            <div className="text-[12px] font-medium text-rose-600">{error}</div>
-          )}
+          <div className="h-5 truncate text-[12px] font-medium text-danger">
+            {error}
+          </div>
 
           <Button
             type="submit"
@@ -109,7 +109,7 @@ export function AuthGate({ setupRequired, onSuccess }: AuthGateProps) {
               (setupRequired && !confirmPassword) ||
               submitting
             }
-            className="h-9 w-full bg-neutral-900 text-[13px] font-medium text-white hover:bg-neutral-800"
+            className="h-9 w-full text-[13px] font-medium"
           >
             {setupRequired ? "创建并进入" : "登录"}
           </Button>

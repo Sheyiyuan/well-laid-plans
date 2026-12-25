@@ -18,6 +18,8 @@ export interface CfEnv {
   WLP_PASSWORD_PEPPER?: string;
 }
 
+let cfSchemaReady = false;
+
 function createD1Executor(d1: D1Database): SqlExecutor {
   const prepare = (sql: string, args?: readonly unknown[]) => {
     const stmt = d1.prepare(sql);
@@ -49,14 +51,17 @@ const app = createApp<CfEnv>((c) => {
   return {
     db,
     executor,
-    ensureReady: () =>
-      ensureSchema(executor, db, c.env.DB, {
+    ensureReady: async () => {
+      if (cfSchemaReady) return;
+      await ensureSchema(executor, db, executor, {
         username: c.env.WLP_USERNAME,
         password: c.env.WLP_PASSWORD,
         seedDemo: c.env.WLP_SEED_DEMO !== "0",
         pbkdf2Iterations,
         passwordPepper,
-      }),
+      });
+      cfSchemaReady = true;
+    },
     token: c.env.WLP_TOKEN,
     authDisabled: c.env.WLP_AUTH_DISABLED === "1",
     allowedOrigins: parseAllowedOrigins(c.env.WLP_ALLOWED_ORIGINS),
@@ -81,7 +86,16 @@ export default {
     }
 
     if (env.ASSETS) {
-      return env.ASSETS.fetch(request);
+      const assetRes = await env.ASSETS.fetch(request);
+      const headers = new Headers(assetRes.headers);
+      headers.set("X-Content-Type-Options", "nosniff");
+      headers.set("X-Frame-Options", "DENY");
+      headers.set("Referrer-Policy", "same-origin");
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        statusText: assetRes.statusText,
+        headers,
+      });
     }
 
     return new Response("Not Found", { status: 404 });

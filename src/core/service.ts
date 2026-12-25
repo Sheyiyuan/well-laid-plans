@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
 import type { SqlExecutor, SqlStatement } from "../db/init.js";
 import {
   projects,
@@ -7,6 +7,7 @@ import {
   taskNotes,
   tasks,
   type SlateDb,
+  type TaskRow,
 } from "../db/schema.js";
 import {
   buildTaskStateMap,
@@ -17,6 +18,7 @@ import {
   computeTags,
   dedupeStrings,
   deriveProjectPrefix,
+  disambiguateProjectPrefix,
   filterTasks,
   formatTaskCode,
   hydrateNote,
@@ -26,10 +28,13 @@ import {
   safeJsonParse,
   slugifyProjectId,
   toTaskSummary,
+  type TaskDepState,
 } from "./logic.js";
 import {
+  MAX_IMPORT_NOTES,
   MAX_IMPORT_PROJECTS,
   MAX_IMPORT_TASKS,
+  MAX_IMPORT_VIEWS,
   type AppSettings,
   type Bucket,
   type CreateProjectInput,
@@ -70,6 +75,8 @@ export class SlateError extends Error {
 
 export interface TaskListResult<T extends Task | TaskSummary = Task> {
   tasks: T[];
+  total: number;
+  hasMore: boolean;
   tags: string[];
   epics: EpicSummary[];
 }
@@ -159,43 +166,72 @@ export class SlateService {
 
   async createProject(input: CreateProjectInput): Promise<Project> {
     const id = input.id ? input.id.trim() : slugifyProjectId(input.name);
-    const existing = await this.db
-      .select({ id: projects.id })
-      .from(projects)
-      .where(eq(projects.id, id))
-      .limit(1);
-    if (existing.length > 0) {
-      throw new SlateError(`Project '${id}' already exists`, 409);
-    }
-
     const name = input.name.trim();
-    const prefix = input.prefix?.trim()
+    const explicitPrefix = input.prefix?.trim()
       ? input.prefix.trim().toUpperCase()
-      : deriveProjectPrefix(name);
+      : undefined;
+    const basePrefix = explicitPrefix ?? deriveProjectPrefix(name);
     const now = new Date().toISOString();
-    const row = {
-      id,
-      name,
-      prefix,
-      color: input.color.trim(),
-      nextSeq: 1,
-      createdAt: now,
-    };
 
-    try {
-      await this.db.insert(projects).values(row);
-    } catch (err) {
-      const retryExisting = await this.db
-        .select({ id: projects.id })
-        .from(projects)
-        .where(eq(projects.id, id))
-        .limit(1);
-      if (retryExisting.length > 0) {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      const existingProjects = await this.db
+        .select({ id: projects.id, prefix: projects.prefix })
+        .from(projects);
+
+      if (existingProjects.some((p) => p.id === id)) {
         throw new SlateError(`Project '${id}' already exists`, 409);
       }
-      throw err;
+
+      const usedPrefixes = new Set(
+        existingProjects.map((p) => p.prefix.trim().toUpperCase()),
+      );
+
+      let prefix: string;
+      if (explicitPrefix) {
+        if (usedPrefixes.has(explicitPrefix)) {
+          throw new SlateError(
+            `Project prefix '${explicitPrefix}' already exists`,
+            409,
+          );
+        }
+        prefix = explicitPrefix;
+      } else {
+        prefix = disambiguateProjectPrefix(basePrefix, usedPrefixes);
+      }
+
+      const row = {
+        id,
+        name,
+        prefix,
+        color: input.color.trim(),
+        nextSeq: 1,
+        createdAt: now,
+      };
+
+      try {
+        await this.db.insert(projects).values(row);
+        return hydrateProject(row, 0, 0);
+      } catch (err) {
+        const retryProjects = await this.db
+          .select({ id: projects.id, prefix: projects.prefix })
+          .from(projects);
+        if (retryProjects.some((p) => p.id === id)) {
+          throw new SlateError(`Project '${id}' already exists`, 409);
+        }
+        if (retryProjects.some((p) => p.prefix.trim().toUpperCase() === prefix)) {
+          if (explicitPrefix) {
+            throw new SlateError(
+              `Project prefix '${explicitPrefix}' already exists`,
+              409,
+            );
+          }
+          continue;
+        }
+        throw err;
+      }
     }
-    return hydrateProject(row, 0, 0);
+
+    throw new SlateError("Failed to allocate unique project prefix", 409);
   }
 
   async deleteProject(id: string): Promise<void> {
@@ -292,22 +328,64 @@ export class SlateService {
     await this.db.delete(projects).where(eq(projects.id, id));
   }
 
-  private async loadTaskStateRows(): Promise<
-    Array<{
-      id: string;
-      code: string;
-      bucket: string;
-      archivedAt: string | null;
-    }>
-  > {
-    return this.db
+  private async findTaskRowByCode(code: string): Promise<TaskRow | null> {
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return null;
+    const exact = await this.db
+      .select()
+      .from(tasks)
+      .where(eq(tasks.code, normalized))
+      .limit(1);
+    if (exact[0]) {
+      return exact[0];
+    }
+    const fallback = await this.db
+      .select()
+      .from(tasks)
+      .where(sql`UPPER(${tasks.code}) = ${normalized}`)
+      .limit(1);
+    return fallback[0] ?? null;
+  }
+
+  private async findTaskIdentityByCode(
+    code: string,
+  ): Promise<{ id: string; code: string } | null> {
+    const normalized = code.trim().toUpperCase();
+    if (!normalized) return null;
+    const exact = await this.db
+      .select({ id: tasks.id, code: tasks.code })
+      .from(tasks)
+      .where(eq(tasks.code, normalized))
+      .limit(1);
+    if (exact[0]) {
+      return exact[0];
+    }
+    const fallback = await this.db
+      .select({ id: tasks.id, code: tasks.code })
+      .from(tasks)
+      .where(sql`UPPER(${tasks.code}) = ${normalized}`)
+      .limit(1);
+    return fallback[0] ?? null;
+  }
+
+  private async loadDepStateMap(
+    dependsOn: readonly string[],
+  ): Promise<Map<string, TaskDepState>> {
+    const normalizedDeps = Array.from(
+      new Set(dependsOn.map((d) => d.trim().toUpperCase()).filter(Boolean)),
+    );
+    if (normalizedDeps.length === 0) {
+      return new Map();
+    }
+    const depRows = await this.db
       .select({
-        id: tasks.id,
         code: tasks.code,
         bucket: tasks.bucket,
         archivedAt: tasks.archivedAt,
       })
-      .from(tasks);
+      .from(tasks)
+      .where(inArray(sql`UPPER(${tasks.code})`, normalizedDeps));
+    return buildTaskStateMap(depRows);
   }
 
   private async loadAllHydratedTasks(): Promise<Task[]> {
@@ -318,15 +396,15 @@ export class SlateService {
 
   async listTasks(
     filter: TaskFilter,
-    opts?: { compact?: false },
+    opts?: { compact?: false; limit?: number; offset?: number },
   ): Promise<TaskListResult<Task>>;
   async listTasks(
     filter: TaskFilter,
-    opts: { compact: true },
+    opts: { compact: true; limit?: number; offset?: number },
   ): Promise<TaskListResult<TaskSummary>>;
   async listTasks(
     filter: TaskFilter,
-    opts?: { compact?: boolean },
+    opts?: { compact?: boolean; limit?: number; offset?: number },
   ): Promise<TaskListResult<Task | TaskSummary>> {
     await this.runAutoArchive();
     const allTasks = await this.loadAllHydratedTasks();
@@ -342,33 +420,36 @@ export class SlateService {
     const sorter =
       filter.archived === "only" ? compareArchivedTasks : compareTasks;
     const matched = filterTasks(allTasks, filter).sort(sorter);
-    const resultTasks = opts?.compact ? matched.map(toTaskSummary) : matched;
+    const total = matched.length;
+    const offset = Math.max(0, opts?.offset ?? 0);
+    const sliced =
+      opts?.limit !== undefined
+        ? matched.slice(offset, offset + opts.limit)
+        : offset > 0
+          ? matched.slice(offset)
+          : matched;
+    const hasMore = offset + sliced.length < total;
+    const resultTasks = opts?.compact ? sliced.map(toTaskSummary) : sliced;
 
-    return { tasks: resultTasks, tags, epics };
+    return { tasks: resultTasks, total, hasMore, tags, epics };
   }
 
   async getTask(code: string): Promise<{ task: Task; notes: TaskNote[] } | null> {
-    const normalized = code.trim().toUpperCase();
-    const stateRows = await this.loadTaskStateRows();
-    const matched = stateRows.find((r) => r.code.toUpperCase() === normalized);
-    if (!matched) {
-      return null;
-    }
-
-    const [targetRows, noteRows] = await Promise.all([
-      this.db.select().from(tasks).where(eq(tasks.id, matched.id)).limit(1),
-      this.db
-        .select()
-        .from(taskNotes)
-        .where(eq(taskNotes.taskCode, matched.code))
-        .orderBy(asc(taskNotes.createdAt)),
-    ]);
-    const target = targetRows[0];
+    const target = await this.findTaskRowByCode(code);
     if (!target) {
       return null;
     }
 
-    const stateByCode = buildTaskStateMap(stateRows);
+    const dependsOn = dedupeStrings(safeJsonParse<string[]>(target.dependsOnJson, []));
+    const [noteRows, stateByCode] = await Promise.all([
+      this.db
+        .select()
+        .from(taskNotes)
+        .where(eq(taskNotes.taskCode, target.code))
+        .orderBy(asc(taskNotes.createdAt)),
+      this.loadDepStateMap(dependsOn),
+    ]);
+
     const task = hydrateTask(target, stateByCode);
 
     return {
@@ -406,66 +487,75 @@ export class SlateService {
       }
     }
 
-    const claimed = await this.db
-      .update(projects)
-      .set({ nextSeq: sql`${projects.nextSeq} + 1` })
-      .where(eq(projects.id, projectId))
-      .returning({ nextSeq: projects.nextSeq, prefix: projects.prefix });
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const claimed = await this.db
+        .update(projects)
+        .set({ nextSeq: sql`${projects.nextSeq} + 1` })
+        .where(eq(projects.id, projectId))
+        .returning({ nextSeq: projects.nextSeq, prefix: projects.prefix });
 
-    const claimedRow = claimed[0];
-    if (!claimedRow) {
-      throw new SlateError(`Project '${projectId}' not found`, 404);
+      const claimedRow = claimed[0];
+      if (!claimedRow) {
+        throw new SlateError(`Project '${projectId}' not found`, 404);
+      }
+
+      const seq = claimedRow.nextSeq - 1;
+      const code = formatTaskCode(claimedRow.prefix, seq);
+      const now = new Date().toISOString();
+      const filteredDependsOn = dedupeStrings(input.dependsOn ?? []).filter(
+        (dep) => dep.toUpperCase() !== code.toUpperCase(),
+      );
+
+      const newRow = {
+        id: crypto.randomUUID(),
+        code,
+        projectId,
+        title: input.title.trim(),
+        bucket: input.bucket,
+        type: input.type,
+        priority: input.priority,
+        urgency: input.urgency,
+        sortOrder: input.sortOrder ?? 0,
+        epic: input.epic ? input.epic.trim() : null,
+        tagsJson: JSON.stringify(dedupeStrings(input.tags ?? [])),
+        dependsOnJson: JSON.stringify(filteredDependsOn),
+        externalRefsJson: JSON.stringify(input.externalRefs ?? []),
+        nextAction: input.nextAction ?? "",
+        detailMd: input.detailMd ?? "",
+        createdAt: now,
+        updatedAt: now,
+        completedAt: input.bucket === "done" ? now : null,
+        archivedAt: null,
+      };
+
+      try {
+        await this.db.insert(tasks).values(newRow);
+        const stateByCode = await this.loadDepStateMap(filteredDependsOn);
+        return hydrateTask(newRow, stateByCode);
+      } catch (err) {
+        const collision = await this.db
+          .select({ projectId: tasks.projectId })
+          .from(tasks)
+          .where(eq(tasks.code, code))
+          .limit(1);
+        if (collision[0]) {
+          if (collision[0].projectId !== projectId) {
+            throw new SlateError(
+              `Task code '${code}' conflicts with another project`,
+              409,
+            );
+          }
+          continue;
+        }
+        throw err;
+      }
     }
 
-    const seq = claimedRow.nextSeq - 1;
-    const code = formatTaskCode(claimedRow.prefix, seq);
-    const now = new Date().toISOString();
-    const filteredDependsOn = dedupeStrings(input.dependsOn ?? []).filter(
-      (dep) => dep.toUpperCase() !== code.toUpperCase(),
-    );
-
-    const newRow = {
-      id: crypto.randomUUID(),
-      code,
-      projectId,
-      title: input.title.trim(),
-      bucket: input.bucket,
-      type: input.type,
-      priority: input.priority,
-      urgency: input.urgency,
-      sortOrder: input.sortOrder ?? 0,
-      epic: input.epic ? input.epic.trim() : null,
-      tagsJson: JSON.stringify(dedupeStrings(input.tags ?? [])),
-      dependsOnJson: JSON.stringify(filteredDependsOn),
-      externalRefsJson: JSON.stringify(input.externalRefs ?? []),
-      nextAction: input.nextAction ?? "",
-      detailMd: input.detailMd ?? "",
-      createdAt: now,
-      updatedAt: now,
-      completedAt: input.bucket === "done" ? now : null,
-      archivedAt: null,
-    };
-
-    await this.db.insert(tasks).values(newRow);
-
-    const stateRows = await this.loadTaskStateRows();
-    return hydrateTask(newRow, buildTaskStateMap(stateRows));
+    throw new SlateError("Failed to allocate unique task code", 409);
   }
 
   async updateTask(code: string, patch: UpdateTaskInput): Promise<Task> {
-    const normalized = code.trim().toUpperCase();
-    const stateRows = await this.loadTaskStateRows();
-    const matched = stateRows.find((r) => r.code.toUpperCase() === normalized);
-    if (!matched) {
-      throw new SlateError(`Task '${code}' not found`, 404);
-    }
-
-    const existingRows = await this.db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, matched.id))
-      .limit(1);
-    const existing = existingRows[0];
+    const existing = await this.findTaskRowByCode(code);
     if (!existing) {
       throw new SlateError(`Task '${code}' not found`, 404);
     }
@@ -552,50 +642,15 @@ export class SlateService {
       })
       .where(eq(tasks.id, existing.id));
 
-    const updatedMapRows = stateRows.map((r) =>
-      r.id === existing.id
-        ? {
-            code: updatedRow.code,
-            bucket: updatedRow.bucket,
-            archivedAt: updatedRow.archivedAt,
-          }
-        : r,
+    const finalDeps = dedupeStrings(
+      safeJsonParse<string[]>(updatedRow.dependsOnJson, []),
     );
-    return hydrateTask(updatedRow, buildTaskStateMap(updatedMapRows));
+    const stateByCode = await this.loadDepStateMap(finalDeps);
+    return hydrateTask(updatedRow, stateByCode);
   }
 
   async archiveTask(code: string, archived = true): Promise<Task> {
     return this.updateTask(code, { archived });
-  }
-
-  async upsertTask(
-    input: CreateTaskInput & { code?: string },
-  ): Promise<{ task: Task; created: boolean }> {
-    if (input.code) {
-      const existing = await this.getTask(input.code);
-      if (existing) {
-        const task = await this.updateTask(existing.task.code, {
-          projectId: input.projectId,
-          title: input.title,
-          bucket: input.bucket,
-          type: input.type,
-          priority: input.priority,
-          urgency: input.urgency,
-          sortOrder: input.sortOrder,
-          epic: input.epic,
-          tags: input.tags,
-          dependsOn: input.dependsOn,
-          externalRefs: input.externalRefs,
-          nextAction: input.nextAction,
-          detailMd: input.detailMd,
-        });
-        return { task, created: false };
-      }
-      throw new SlateError(`Task '${input.code}' not found for update`, 404);
-    }
-
-    const task = await this.createTask(input);
-    return { task, created: true };
   }
 
   async moveTask(
@@ -618,30 +673,44 @@ export class SlateService {
   }
 
   async deleteTask(code: string): Promise<void> {
-    const normalized = code.trim().toUpperCase();
-    const allRows = await this.db
-      .select({
-        id: tasks.id,
-        code: tasks.code,
-        archivedAt: tasks.archivedAt,
-        dependsOnJson: tasks.dependsOnJson,
-      })
-      .from(tasks);
-    const target = allRows.find((r) => r.code.toUpperCase() === normalized);
+    const target = await this.findTaskRowByCode(code);
     if (!target) {
       throw new SlateError(`Task '${code}' not found`, 404);
     }
     if (!target.archivedAt) {
-      throw new SlateError("Task must be archived before deletion", 409);
+      throw new SlateError("Only archived tasks can be permanently deleted", 409);
     }
+
+    const deleted = await this.db
+      .delete(tasks)
+      .where(and(eq(tasks.id, target.id), isNotNull(tasks.archivedAt)))
+      .returning({ id: tasks.id });
+    if (deleted.length === 0) {
+      const stillExists = await this.db
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, target.id))
+        .limit(1);
+      if (stillExists.length === 0) {
+        throw new SlateError(`Task '${code}' not found`, 404);
+      }
+      throw new SlateError("Only archived tasks can be permanently deleted", 409);
+    }
+
+    const normalized = target.code.trim().toUpperCase();
+    const remainingRows = await this.db
+      .select({
+        id: tasks.id,
+        dependsOnJson: tasks.dependsOnJson,
+      })
+      .from(tasks);
 
     const now = new Date().toISOString();
     const statements: SqlStatement[] = [];
 
-    for (const row of allRows) {
-      if (row.id === target.id) continue;
+    for (const row of remainingRows) {
       const deps = safeJsonParse<string[]>(row.dependsOnJson, []);
-      const nextDeps = deps.filter((dep) => dep.toUpperCase() !== normalized);
+      const nextDeps = deps.filter((dep) => dep.trim().toUpperCase() !== normalized);
       if (nextDeps.length !== deps.length) {
         const cleanedJson = JSON.stringify(dedupeStrings(nextDeps));
         if (this.executor) {
@@ -666,24 +735,15 @@ export class SlateService {
         sql: "DELETE FROM task_notes WHERE task_code = ?",
         args: [target.code],
       });
-      statements.push({
-        sql: "DELETE FROM tasks WHERE id = ?",
-        args: [target.id],
-      });
       await this.executor.batch(statements);
       return;
     }
 
     await this.db.delete(taskNotes).where(eq(taskNotes.taskCode, target.code));
-    await this.db.delete(tasks).where(eq(tasks.id, target.id));
   }
 
   async addNote(code: string, content: string): Promise<TaskNote> {
-    const normalized = code.trim().toUpperCase();
-    const allRows = await this.db
-      .select({ id: tasks.id, code: tasks.code })
-      .from(tasks);
-    const target = allRows.find((r) => r.code.toUpperCase() === normalized);
+    const target = await this.findTaskIdentityByCode(code);
     if (!target) {
       throw new SlateError(`Task '${code}' not found`, 404);
     }
@@ -706,11 +766,7 @@ export class SlateService {
   }
 
   async deleteNote(code: string, noteId: string): Promise<void> {
-    const normalized = code.trim().toUpperCase();
-    const allRows = await this.db
-      .select({ id: tasks.id, code: tasks.code })
-      .from(tasks);
-    const target = allRows.find((r) => r.code.toUpperCase() === normalized);
+    const target = await this.findTaskIdentityByCode(code);
     if (!target) {
       throw new SlateError(`Task '${code}' not found`, 404);
     }
@@ -825,6 +881,18 @@ export class SlateService {
         400,
       );
     }
+    if (input.notes.length > MAX_IMPORT_NOTES) {
+      throw new SlateError(
+        `Cannot import more than ${MAX_IMPORT_NOTES} notes`,
+        400,
+      );
+    }
+    if (input.views.length > MAX_IMPORT_VIEWS) {
+      throw new SlateError(
+        `Cannot import more than ${MAX_IMPORT_VIEWS} views`,
+        400,
+      );
+    }
 
     if (!this.executor) {
       throw new SlateError("Transactional SQL executor is required for import", 500);
@@ -835,38 +903,84 @@ export class SlateService {
 
     // In-memory preflight validation before touching the database.
     const seenProjectIds = new Set<string>();
+    const seenProjectPrefixes = new Map<string, string>();
     for (const p of input.projects) {
-      if (seenProjectIds.has(p.id)) {
-        throw new SlateError(`Duplicate project id '${p.id}' in snapshot`, 400);
+      const projectId = p.id.trim();
+      if (seenProjectIds.has(projectId)) {
+        throw new SlateError(`Duplicate project id '${projectId}' in snapshot`, 400);
       }
-      seenProjectIds.add(p.id);
+      seenProjectIds.add(projectId);
+
+      const normPrefix = p.prefix.trim().toUpperCase();
+      if (!normPrefix) {
+        throw new SlateError(`Project '${projectId}' has an empty prefix`, 400);
+      }
+      const existingOwner = seenProjectPrefixes.get(normPrefix);
+      if (existingOwner && existingOwner !== projectId) {
+        throw new SlateError(
+          `Duplicate project prefix '${normPrefix}' in snapshot`,
+          400,
+        );
+      }
+      seenProjectPrefixes.set(normPrefix, projectId);
     }
 
     const existingProjects =
       mode === "merge"
         ? await this.db
-            .select({ id: projects.id, nextSeq: projects.nextSeq })
+            .select({
+              id: projects.id,
+              prefix: projects.prefix,
+              nextSeq: projects.nextSeq,
+            })
             .from(projects)
         : [];
     const existingTasks =
       mode === "merge"
         ? await this.db
-            .select({ code: tasks.code, projectId: tasks.projectId })
+            .select({
+              id: tasks.id,
+              code: tasks.code,
+              projectId: tasks.projectId,
+            })
             .from(tasks)
         : [];
+
+    if (mode === "merge") {
+      for (const ep of existingProjects) {
+        const epPrefix = ep.prefix.trim().toUpperCase();
+        const incomingOwner = seenProjectPrefixes.get(epPrefix);
+        if (incomingOwner && incomingOwner !== ep.id) {
+          throw new SlateError(
+            `Project prefix '${epPrefix}' conflicts with existing project '${ep.id}'`,
+            409,
+          );
+        }
+      }
+    }
 
     const validProjectIds = new Set<string>(seenProjectIds);
     for (const ep of existingProjects) {
       validProjectIds.add(ep.id);
     }
 
+    const existingTaskCodeById = new Map<string, string>();
+    const validTaskCodes = new Set<string>();
+    for (const et of existingTasks) {
+      const upperCode = et.code.trim().toUpperCase();
+      existingTaskCodeById.set(et.id, upperCode);
+      validTaskCodes.add(upperCode);
+    }
+
     const seenTaskIds = new Set<string>();
     const seenTaskCodes = new Set<string>();
     for (const t of input.tasks) {
-      const normalizedCode = t.code.toUpperCase();
-      if (!validProjectIds.has(t.projectId)) {
+      const normalizedCode = t.code.trim().toUpperCase();
+      const taskProjectId = t.projectId.trim();
+      const taskId = t.id?.trim();
+      if (!validProjectIds.has(taskProjectId)) {
         throw new SlateError(
-          `Task '${t.code}' references unknown projectId '${t.projectId}'`,
+          `Task '${normalizedCode}' references unknown projectId '${taskProjectId}'`,
           400,
         );
       }
@@ -877,31 +991,48 @@ export class SlateService {
         );
       }
       seenTaskCodes.add(normalizedCode);
-      if (t.id) {
-        if (seenTaskIds.has(t.id)) {
-          throw new SlateError(`Duplicate task id '${t.id}' in snapshot`, 400);
+      validTaskCodes.add(normalizedCode);
+      if (taskId) {
+        if (seenTaskIds.has(taskId)) {
+          throw new SlateError(`Duplicate task id '${taskId}' in snapshot`, 400);
         }
-        seenTaskIds.add(t.id);
+        seenTaskIds.add(taskId);
+        const existingCodeForId = existingTaskCodeById.get(taskId);
+        if (existingCodeForId && existingCodeForId !== normalizedCode) {
+          throw new SlateError(
+            `Task id '${taskId}' conflicts with existing task '${existingCodeForId}'`,
+            409,
+          );
+        }
       }
     }
 
     const seenNoteIds = new Set<string>();
     for (const n of input.notes) {
-      if (n.id) {
-        if (seenNoteIds.has(n.id)) {
-          throw new SlateError(`Duplicate note id '${n.id}' in snapshot`, 400);
+      const normalizedTaskCode = n.taskCode.trim().toUpperCase();
+      const noteId = n.id?.trim();
+      if (!validTaskCodes.has(normalizedTaskCode)) {
+        throw new SlateError(
+          `Note references unknown taskCode '${normalizedTaskCode}'`,
+          400,
+        );
+      }
+      if (noteId) {
+        if (seenNoteIds.has(noteId)) {
+          throw new SlateError(`Duplicate note id '${noteId}' in snapshot`, 400);
         }
-        seenNoteIds.add(n.id);
+        seenNoteIds.add(noteId);
       }
     }
 
     const seenViewIds = new Set<string>();
     for (const v of input.views) {
-      if (v.id) {
-        if (seenViewIds.has(v.id)) {
-          throw new SlateError(`Duplicate view id '${v.id}' in snapshot`, 400);
+      const viewId = v.id?.trim();
+      if (viewId) {
+        if (seenViewIds.has(viewId)) {
+          throw new SlateError(`Duplicate view id '${viewId}' in snapshot`, 400);
         }
-        seenViewIds.add(v.id);
+        seenViewIds.add(viewId);
       }
     }
 
@@ -917,7 +1048,7 @@ export class SlateService {
       trackSeq(row.projectId, row.code);
     }
     for (const t of input.tasks) {
-      trackSeq(t.projectId, t.code.toUpperCase());
+      trackSeq(t.projectId.trim(), t.code.trim().toUpperCase());
     }
 
     const existingNextSeqByProject = new Map<string, number>();
@@ -937,8 +1068,9 @@ export class SlateService {
     }
 
     for (const p of input.projects) {
-      const maxSeq = maxSeqByProject.get(p.id) ?? 0;
-      const prevNextSeq = existingNextSeqByProject.get(p.id) ?? 1;
+      const projectId = p.id.trim();
+      const maxSeq = maxSeqByProject.get(projectId) ?? 0;
+      const prevNextSeq = existingNextSeqByProject.get(projectId) ?? 1;
       const finalNextSeq = Math.max(p.nextSeq, prevNextSeq, maxSeq + 1);
       statements.push({
         sql: `INSERT INTO projects (id, name, prefix, color, next_seq, created_at)
@@ -949,10 +1081,10 @@ export class SlateService {
                 color = excluded.color,
                 next_seq = excluded.next_seq`,
         args: [
-          p.id,
-          p.name,
-          p.prefix.toUpperCase(),
-          p.color,
+          projectId,
+          p.name.trim(),
+          p.prefix.trim().toUpperCase(),
+          p.color.trim(),
           finalNextSeq,
           p.createdAt ?? now,
         ],
@@ -960,7 +1092,7 @@ export class SlateService {
     }
 
     for (const t of input.tasks) {
-      const normalizedCode = t.code.toUpperCase();
+      const normalizedCode = t.code.trim().toUpperCase();
       const filteredDeps = dedupeStrings(t.dependsOn).filter(
         (dep) => dep.toUpperCase() !== normalizedCode,
       );
@@ -988,10 +1120,10 @@ export class SlateService {
                 completed_at = excluded.completed_at,
                 archived_at = excluded.archived_at`,
         args: [
-          t.id ?? crypto.randomUUID(),
+          t.id?.trim() || crypto.randomUUID(),
           normalizedCode,
-          t.projectId,
-          t.title,
+          t.projectId.trim(),
+          t.title.trim(),
           t.bucket,
           t.type,
           t.priority,
@@ -1019,9 +1151,9 @@ export class SlateService {
                 task_code = excluded.task_code,
                 content = excluded.content`,
         args: [
-          n.id ?? crypto.randomUUID(),
-          n.taskCode.toUpperCase(),
-          n.content,
+          n.id?.trim() || crypto.randomUUID(),
+          n.taskCode.trim().toUpperCase(),
+          n.content.trim(),
           n.createdAt ?? now,
         ],
       });
@@ -1037,11 +1169,11 @@ export class SlateService {
                 filters_json = excluded.filters_json,
                 layout = excluded.layout`,
         args: [
-          v.id ?? crypto.randomUUID(),
-          v.name,
-          v.icon,
+          v.id?.trim() || crypto.randomUUID(),
+          v.name.trim(),
+          v.icon.trim(),
           JSON.stringify(v.filters),
-          v.layout,
+          v.layout.trim(),
           v.createdAt ?? now,
         ],
       });

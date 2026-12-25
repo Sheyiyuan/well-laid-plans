@@ -119,6 +119,8 @@ export interface SavedView {
 
 export interface TasksResponse {
   tasks: Task[];
+  total?: number;
+  hasMore?: boolean;
   tags: Array<string | { name: string; count: number }>;
   epics: Array<string | EpicInfo>;
 }

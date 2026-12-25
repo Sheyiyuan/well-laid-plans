@@ -16,7 +16,7 @@ import type {
   TaskType,
   Urgency,
 } from "./types.js";
-import { BUCKETS, PRIORITIES, QUADRANTS, TASK_TYPES, URGENCIES } from "./types.js";
+import { BUCKETS, PRIORITIES, TASK_TYPES, URGENCIES } from "./types.js";
 
 export const URGENCY_WEIGHT: Record<Urgency, number> = {
   urgent: 0,
@@ -109,7 +109,8 @@ export function evaluateDependencies(
   const cancelledDeps: string[] = [];
 
   for (const depCode of dependsOn) {
-    const depState = stateByCode.get(depCode);
+    const normalized = depCode.trim().toUpperCase();
+    const depState = stateByCode.get(normalized) ?? stateByCode.get(depCode);
     if (!depState) {
       isBlocked = true;
       continue;
@@ -132,7 +133,7 @@ export function buildTaskStateMap(
 ): Map<string, TaskDepState> {
   const map = new Map<string, TaskDepState>();
   for (const row of rows) {
-    map.set(row.code, {
+    map.set(row.code.trim().toUpperCase(), {
       bucket: asBucket(row.bucket),
       archivedAt: row.archivedAt ?? null,
     });
@@ -365,7 +366,7 @@ export function computeDigest(
     total: tasks.length,
     counts,
     quadrants,
-    recommended: readyUnblocked[0] ?? null,
+    recommended: readyUnblocked[0] ? toTaskSummary(readyUnblocked[0]) : null,
     blockedCount,
     updatedAt,
   };
@@ -396,22 +397,6 @@ export function parseCsvParam(value: string | undefined | null): string[] | unde
     .map((s) => s.trim())
     .filter(Boolean);
   return parts.length > 0 ? parts : undefined;
-}
-
-export function parseEnumCsv<T extends string>(
-  value: string | undefined | null,
-  allowed: readonly T[],
-): T[] | undefined {
-  const items = parseCsvParam(value);
-  if (!items) return undefined;
-  const filtered = items.filter((item): item is T =>
-    (allowed as readonly string[]).includes(item),
-  );
-  return filtered.length > 0 ? filtered : undefined;
-}
-
-export function parseQuadrantsCsv(value: string | undefined | null): Quadrant[] | undefined {
-  return parseEnumCsv(value, QUADRANTS);
 }
 
 /**
@@ -447,4 +432,22 @@ export function deriveProjectPrefix(name: string): string {
     return letters.slice(0, 3);
   }
   return "PRJ";
+}
+
+export function disambiguateProjectPrefix(
+  basePrefix: string,
+  usedPrefixes: ReadonlySet<string>,
+): string {
+  const cleanBase = basePrefix.trim().toUpperCase() || "PRJ";
+  if (!usedPrefixes.has(cleanBase)) {
+    return cleanBase;
+  }
+  for (let suffix = 2; suffix < 10_000; suffix += 1) {
+    const suffixStr = String(suffix);
+    const candidate = `${cleanBase.slice(0, Math.max(1, 12 - suffixStr.length))}${suffixStr}`;
+    if (!usedPrefixes.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `P${crypto.randomUUID().slice(0, 7).toUpperCase()}`;
 }

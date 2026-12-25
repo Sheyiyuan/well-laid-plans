@@ -33,7 +33,7 @@ function DialogOverlay({
     <DialogPrimitive.Overlay
       data-slot="dialog-overlay"
       className={cn(
-        "slate-overlay fixed inset-0 z-50 bg-black/20 backdrop-blur-[1px]",
+        "slate-overlay fixed inset-0 z-50 bg-overlay backdrop-blur-[1px]",
         className
       )}
       {...props}
@@ -55,14 +55,14 @@ function DialogContent({
       <DialogPrimitive.Content
         data-slot="dialog-content"
         className={cn(
-          "slate-dialog fixed left-1/2 top-1/2 z-50 grid w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl border border-neutral-200/80 bg-white p-5 shadow-[0_16px_48px_rgba(0,0,0,0.10)] focus:outline-none",
+          "slate-dialog fixed left-1/2 top-1/2 z-50 grid w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 gap-4 rounded-xl border border-line-strong bg-surface-elevated p-5 text-fg shadow-[var(--wlp-shadow-md)] focus:outline-none",
           className
         )}
         {...props}
       >
         {children}
         {!hideClose && (
-          <DialogPrimitive.Close className="absolute right-4 top-4 inline-flex h-7 w-7 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-100 hover:text-neutral-900 focus:outline-none cursor-pointer">
+          <DialogPrimitive.Close className="absolute right-4 top-4 inline-flex h-7 w-7 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg focus:outline-none cursor-pointer">
             <X className="h-4 w-4" />
             <span className="sr-only">Close</span>
           </DialogPrimitive.Close>
@@ -106,7 +106,7 @@ function DialogTitle({
     <DialogPrimitive.Title
       data-slot="dialog-title"
       className={cn(
-        "text-[15px] font-semibold tracking-tight text-neutral-950",
+        "text-[15px] font-semibold tracking-tight text-fg",
         className
       )}
       {...props}
@@ -121,7 +121,7 @@ function DialogDescription({
   return (
     <DialogPrimitive.Description
       data-slot="dialog-description"
-      className={cn("text-xs text-neutral-500", className)}
+      className={cn("text-xs text-fg-muted", className)}
       {...props}
     />
   );

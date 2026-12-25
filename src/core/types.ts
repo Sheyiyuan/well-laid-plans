@@ -148,7 +148,7 @@ export interface Digest {
   total: number;
   counts: Record<Bucket, number>;
   quadrants: Record<Quadrant, number>;
-  recommended: Task | null;
+  recommended: TaskSummary | null;
   blockedCount: number;
   updatedAt: string;
 }
@@ -266,6 +266,8 @@ export interface ExportSnapshot {
 
 export const MAX_IMPORT_PROJECTS = 200;
 export const MAX_IMPORT_TASKS = 5000;
+export const MAX_IMPORT_NOTES = 20_000;
+export const MAX_IMPORT_VIEWS = 200;
 
 export const ImportSnapshotSchema = z.object({
   version: z.literal(1).default(1),
@@ -274,10 +276,10 @@ export const ImportSnapshotSchema = z.object({
   projects: z
     .array(
       z.object({
-        id: z.string().min(1),
-        name: z.string().min(1),
-        prefix: z.string().min(1),
-        color: z.string().default("#2563eb"),
+        id: z.string().trim().min(1),
+        name: z.string().trim().min(1),
+        prefix: z.string().trim().min(1),
+        color: z.string().trim().default("#2563eb"),
         nextSeq: z.number().int().min(1).default(1),
         createdAt: z.string().optional(),
       }),
@@ -287,10 +289,10 @@ export const ImportSnapshotSchema = z.object({
   tasks: z
     .array(
       z.object({
-        id: z.string().min(1).optional(),
-        code: z.string().min(1),
-        projectId: z.string().min(1),
-        title: z.string().min(1),
+        id: z.string().trim().min(1).optional(),
+        code: z.string().trim().min(1),
+        projectId: z.string().trim().min(1),
+        title: z.string().trim().min(1),
         bucket: BucketSchema.default("ready"),
         type: TaskTypeSchema.default("feature"),
         priority: PrioritySchema.default("P2"),
@@ -321,24 +323,26 @@ export const ImportSnapshotSchema = z.object({
   notes: z
     .array(
       z.object({
-        id: z.string().min(1).optional(),
-        taskCode: z.string().min(1),
-        content: z.string().min(1),
+        id: z.string().trim().min(1).optional(),
+        taskCode: z.string().trim().min(1),
+        content: z.string().trim().min(1),
         createdAt: z.string().optional(),
       }),
     )
+    .max(MAX_IMPORT_NOTES, `Cannot import more than ${MAX_IMPORT_NOTES} notes`)
     .default([]),
   views: z
     .array(
       z.object({
-        id: z.string().min(1).optional(),
-        name: z.string().min(1),
-        icon: z.string().default("layers"),
+        id: z.string().trim().min(1).optional(),
+        name: z.string().trim().min(1),
+        icon: z.string().trim().default("layers"),
         filters: z.record(z.unknown()).default({}),
-        layout: z.string().default("table"),
+        layout: z.string().trim().default("table"),
         createdAt: z.string().optional(),
       }),
     )
+    .max(MAX_IMPORT_VIEWS, `Cannot import more than ${MAX_IMPORT_VIEWS} views`)
     .default([]),
   settings: z
     .object({

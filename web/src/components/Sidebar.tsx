@@ -122,12 +122,12 @@ export function Sidebar({
     const manageOpen = isMobile ? manageOpenMobile : manageOpenDesktop;
     const setManageOpen = isMobile ? setManageOpenMobile : setManageOpenDesktop;
     return (
-      <div className="flex h-full w-56 lg:w-56 flex-col bg-[#FBFBFB] select-none">
+      <div className="flex h-full w-56 lg:w-56 flex-col bg-surface-secondary select-none">
         {/* Brand Header (h-12 aligned with TopBar) */}
-        <div className="flex h-12 shrink-0 items-center justify-between border-b border-neutral-200/70 px-3.5">
+        <div className="flex h-12 shrink-0 items-center justify-between border-b border-line px-3.5">
           <div className="flex items-center gap-2 min-w-0">
             <BrandLogo className="h-5 w-5 shrink-0" />
-            <span className="truncate text-[14px] font-semibold tracking-tight text-neutral-950">
+            <span className="truncate text-[14px] font-semibold tracking-tight text-fg">
               计划妥当
             </span>
           </div>
@@ -138,18 +138,18 @@ export function Sidebar({
                 <button
                   type="button"
                   aria-label="管理项目"
-                  className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-200/60 hover:text-neutral-900 cursor-pointer"
+                  className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>
               </PopoverTrigger>
               <PopoverContent align="start" className="w-56 p-1.5">
                 {projects.length > 0 && (
-                  <div className="mb-1 max-h-52 overflow-y-auto space-y-0.5 border-b border-neutral-100 pb-1.5">
+                  <div className="mb-1 max-h-52 overflow-y-auto space-y-0.5 border-b border-line pb-1.5">
                     {projects.map((project) => (
                       <div
                         key={project.id}
-                        className="flex items-center justify-between gap-2 rounded-md px-2 py-1 text-[12.5px] hover:bg-neutral-50"
+                        className="flex items-center justify-between gap-2 rounded-md px-2 py-1 text-[12.5px] hover:bg-surface-hover"
                       >
                         <button
                           type="button"
@@ -157,7 +157,7 @@ export function Sidebar({
                             onSelectProject(project.id);
                             setManageOpen(false);
                           }}
-                          className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium text-neutral-700 hover:text-neutral-950 cursor-pointer"
+                          className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium text-fg-secondary hover:text-fg cursor-pointer"
                         >
                           <span
                             className="h-1.5 w-1.5 rounded-full shrink-0 opacity-80"
@@ -187,7 +187,7 @@ export function Sidebar({
                             if (ok) onDeleteProject(project);
                           }}
                           aria-label={`删除 ${project.name}`}
-                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-neutral-300 transition-colors hover:bg-neutral-100 hover:text-rose-600 cursor-pointer"
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-subtle transition-colors hover:bg-surface-hover hover:text-danger cursor-pointer"
                         >
                           <Trash2 className="h-3 w-3" />
                         </button>
@@ -202,9 +202,9 @@ export function Sidebar({
                     setManageOpen(false);
                     onOpenCreateProject();
                   }}
-                  className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[12.5px] font-medium text-neutral-700 transition-colors hover:bg-neutral-100 hover:text-neutral-950 cursor-pointer"
+                  className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[12.5px] font-medium text-fg-secondary transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
                 >
-                  <Plus className="h-3.5 w-3.5 text-neutral-400" />
+                  <Plus className="h-3.5 w-3.5 text-fg-muted" />
                   <span>新建项目</span>
                 </button>
               </PopoverContent>
@@ -215,7 +215,7 @@ export function Sidebar({
                 type="button"
                 onClick={onCloseMobile}
                 aria-label="关闭侧栏"
-                className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-200/60 hover:text-neutral-900 cursor-pointer"
+                className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -227,7 +227,7 @@ export function Sidebar({
         <div className="flex-1 overflow-y-auto no-scrollbar px-2.5 py-3 space-y-4">
           {/* 1. Projects */}
           <div>
-            <div className="px-2 pb-1 text-[11px] font-medium text-neutral-400">
+            <div className="px-2 pb-1 text-[11px] font-medium text-fg-muted">
               项目
             </div>
             <div className="space-y-0.5">
@@ -237,12 +237,12 @@ export function Sidebar({
                 className={cn(
                   "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
                   !filters.projectId
-                    ? "bg-neutral-200/60 text-neutral-950"
-                    : "text-neutral-500 hover:bg-neutral-200/40 hover:text-neutral-900"
+                    ? "bg-surface-hover text-fg"
+                    : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
                 )}
               >
                 <span className="truncate">全部</span>
-                <span className="font-mono text-[11px] text-neutral-400 tabular-nums">
+                <span className="font-mono text-[11px] text-fg-muted tabular-nums">
                   {totalTaskCount}
                 </span>
               </button>
@@ -259,8 +259,8 @@ export function Sidebar({
                     className={cn(
                       "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
                       active
-                        ? "bg-neutral-200/60 text-neutral-950"
-                        : "text-neutral-500 hover:bg-neutral-200/40 hover:text-neutral-900"
+                        ? "bg-surface-hover text-fg"
+                        : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
                     )}
                   >
                     <span className="flex min-w-0 items-center gap-2">
@@ -271,7 +271,7 @@ export function Sidebar({
                       <span className="truncate">{project.name}</span>
                     </span>
                     {count !== undefined && (
-                      <span className="font-mono text-[11px] text-neutral-400 tabular-nums shrink-0">
+                      <span className="font-mono text-[11px] text-fg-muted tabular-nums shrink-0">
                         {count}
                       </span>
                     )}
@@ -284,14 +284,14 @@ export function Sidebar({
           {/* 2. Status Buckets */}
           <div>
             <div className="flex items-center justify-between px-2 pb-1">
-              <span className="text-[11px] font-medium text-neutral-400">
+              <span className="text-[11px] font-medium text-fg-muted">
                 状态
               </span>
               {hasActiveFilters && availableTags.length === 0 && (
                 <button
                   type="button"
                   onClick={onClearFilters}
-                  className="text-[11px] font-medium text-neutral-400 hover:text-neutral-900 transition-colors cursor-pointer"
+                  className="text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
                 >
                   清除
                 </button>
@@ -310,15 +310,15 @@ export function Sidebar({
                     className={cn(
                       "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
                       active
-                        ? "bg-neutral-200/60 text-neutral-950"
-                        : "text-neutral-500 hover:bg-neutral-200/40 hover:text-neutral-900"
+                        ? "bg-surface-hover text-fg"
+                        : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
                     )}
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <StatusGlyph bucket={bucket} size={9} />
                       <span className="truncate">{meta.label}</span>
                     </span>
-                    <span className="font-mono text-[11px] text-neutral-400 tabular-nums shrink-0">
+                    <span className="font-mono text-[11px] text-fg-muted tabular-nums shrink-0">
                       {count}
                     </span>
                   </button>
@@ -334,7 +334,7 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={() => setEpicsExpanded((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
                 >
                   {epicsExpanded ? (
                     <ChevronDown className="h-3 w-3" />
@@ -354,8 +354,8 @@ export function Sidebar({
                         className={cn(
                           "inline-flex h-5 w-5 items-center justify-center rounded transition-colors cursor-pointer",
                           groupByEpic
-                            ? "bg-neutral-200/70 text-neutral-950"
-                            : "text-neutral-400 hover:bg-neutral-200/40 hover:text-neutral-800"
+                            ? "bg-surface-hover text-fg"
+                            : "text-fg-muted hover:bg-surface-hover hover:text-fg"
                         )}
                       >
                         <Layers2 className="h-3 w-3" />
@@ -378,12 +378,12 @@ export function Sidebar({
                         className={cn(
                           "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
                           active
-                            ? "bg-neutral-200/60 text-neutral-950"
-                            : "text-neutral-500 hover:bg-neutral-200/40 hover:text-neutral-900"
+                            ? "bg-surface-hover text-fg"
+                            : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
                         )}
                       >
                         <span className="truncate">{epic.name}</span>
-                        <span className="font-mono text-[10.5px] text-neutral-400 tabular-nums shrink-0">
+                        <span className="font-mono text-[10.5px] text-fg-muted tabular-nums shrink-0">
                           {epic.done}/{epic.total}
                         </span>
                       </button>
@@ -401,7 +401,7 @@ export function Sidebar({
                 <button
                   type="button"
                   onClick={() => setTagsExpanded((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-neutral-400 hover:text-neutral-700 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
                 >
                   {tagsExpanded ? (
                     <ChevronDown className="h-3 w-3" />
@@ -415,7 +415,7 @@ export function Sidebar({
                   <button
                     type="button"
                     onClick={onClearFilters}
-                    className="text-[11px] font-medium text-neutral-400 hover:text-neutral-900 transition-colors cursor-pointer"
+                    className="text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
                   >
                     清除
                   </button>
@@ -434,8 +434,8 @@ export function Sidebar({
                         className={cn(
                           "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
                           selected
-                            ? "bg-neutral-200/60 text-neutral-950"
-                            : "text-neutral-500 hover:bg-neutral-200/40 hover:text-neutral-900"
+                            ? "bg-surface-hover text-fg"
+                            : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
                         )}
                       >
                         <span className="flex min-w-0 items-center gap-1.5">
@@ -443,13 +443,13 @@ export function Sidebar({
                             className={cn(
                               "h-3 w-3 shrink-0 transition-opacity",
                               selected
-                                ? "text-neutral-900 opacity-100"
+                                ? "text-fg opacity-100"
                                 : "opacity-0"
                             )}
                           />
                           <span className="truncate">#{tag.name}</span>
                         </span>
-                        <span className="font-mono text-[10.5px] text-neutral-400 tabular-nums shrink-0">
+                        <span className="font-mono text-[10.5px] text-fg-muted tabular-nums shrink-0">
                           {tag.count}
                         </span>
                       </button>
@@ -462,26 +462,26 @@ export function Sidebar({
         </div>
 
         {/* Fixed Archive Entry above Account Bar */}
-        <div className="shrink-0 border-t border-neutral-200/70 px-2.5 py-1.5">
+        <div className="shrink-0 border-t border-line px-2.5 py-1.5">
           <button
             type="button"
             onClick={onOpenArchive}
-            className="flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium text-neutral-500 transition-colors duration-100 hover:bg-neutral-200/40 hover:text-neutral-900 cursor-pointer"
+            className="flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium text-fg-secondary transition-colors duration-100 hover:bg-surface-hover hover:text-fg cursor-pointer"
           >
             <span className="flex items-center gap-2">
-              <Archive className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+              <Archive className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
               <span>归档</span>
             </span>
-            <span className="font-mono text-[11px] text-neutral-400 tabular-nums">
+            <span className="font-mono text-[11px] text-fg-muted tabular-nums">
               {archivedCount}
             </span>
           </button>
         </div>
 
         {/* Fixed Bottom Account / API Key Bar */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-neutral-200/70 px-3 py-2.5">
-          <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-medium text-neutral-700">
-            <User className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line px-3 py-2.5">
+          <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-medium text-fg-secondary">
+            <User className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
             <span className="truncate">{username || "admin"}</span>
           </div>
 
@@ -492,7 +492,7 @@ export function Sidebar({
                   type="button"
                   onClick={onOpenSettings}
                   aria-label="设置"
-                  className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-200/60 hover:text-neutral-900 cursor-pointer"
+                  className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
                 >
                   <Settings className="h-3.5 w-3.5" />
                 </button>
@@ -507,7 +507,7 @@ export function Sidebar({
                     type="button"
                     onClick={onLogout}
                     aria-label="退出登录"
-                    className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-neutral-400 transition-colors hover:bg-neutral-200/60 hover:text-neutral-900 cursor-pointer"
+                    className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
                   >
                     <LogOut className="h-3.5 w-3.5" />
                   </button>
@@ -526,7 +526,7 @@ export function Sidebar({
       {/* Desktop Collapsible Fixed Sidebar (lg+) */}
       <aside
         className={cn(
-          "hidden lg:block shrink-0 overflow-hidden transition-[width] duration-200 ease-out border-neutral-200/70",
+          "hidden lg:block shrink-0 overflow-hidden transition-[width] duration-200 ease-out border-line",
           openDesktop ? "w-56 border-r" : "w-0 border-r-0"
         )}
       >
@@ -538,9 +538,9 @@ export function Sidebar({
         <div className="fixed inset-0 z-40 lg:hidden">
           <div
             onClick={onCloseMobile}
-            className="fixed inset-0 bg-black/20 backdrop-blur-[1px]"
+            className="fixed inset-0 bg-overlay backdrop-blur-[1px]"
           />
-          <div className="fixed inset-y-0 left-0 z-40 h-full w-56 border-r border-neutral-200/80 shadow-[8px_0_24px_rgba(0,0,0,0.08)]">
+          <div className="fixed inset-y-0 left-0 z-40 h-full w-56 border-r border-line-strong shadow-[var(--wlp-shadow-drawer)]">
             {renderContent(true)}
           </div>
         </div>

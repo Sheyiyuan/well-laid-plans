@@ -44,28 +44,28 @@ export const BUCKET_META: Record<
 > = {
   in_progress: {
     label: "进行中",
-    dot: "bg-sky-500/80",
-    text: "text-neutral-700",
+    dot: "bg-type-feature/85",
+    text: "text-fg-secondary",
   },
   ready: {
     label: "就绪",
-    dot: "bg-emerald-500/80",
-    text: "text-neutral-700",
+    dot: "bg-type-debt/85",
+    text: "text-fg-secondary",
   },
   watch: {
     label: "阻塞",
-    dot: "bg-violet-400/80",
-    text: "text-neutral-700",
+    dot: "bg-type-decision/85",
+    text: "text-fg-secondary",
   },
   needs_decision: {
     label: "待决策",
-    dot: "bg-amber-500/80",
-    text: "text-neutral-700",
+    dot: "bg-warning/85",
+    text: "text-fg-secondary",
   },
   done: {
     label: "已完成",
-    dot: "bg-neutral-300",
-    text: "text-neutral-400",
+    dot: "bg-fg-subtle",
+    text: "text-fg-muted",
   },
 };
 
@@ -79,23 +79,23 @@ export const PRIORITY_META: Record<
 > = {
   P0: {
     label: "P0",
-    text: "text-rose-600 font-semibold",
-    dot: "bg-rose-500/80",
+    text: "text-danger font-semibold",
+    dot: "bg-danger/85",
   },
   P1: {
     label: "P1",
-    text: "text-neutral-900 font-semibold",
-    dot: "bg-neutral-800",
+    text: "text-fg font-semibold",
+    dot: "bg-fg",
   },
   P2: {
     label: "P2",
-    text: "text-neutral-500 font-medium",
-    dot: "bg-neutral-400",
+    text: "text-fg-muted font-medium",
+    dot: "bg-fg-muted",
   },
   P3: {
     label: "P3",
-    text: "text-neutral-300 font-normal",
-    dot: "bg-neutral-300",
+    text: "text-fg-subtle font-normal",
+    dot: "bg-fg-subtle",
   },
 };
 
@@ -109,23 +109,23 @@ export const URGENCY_META: Record<
 > = {
   urgent: {
     label: "紧急",
-    dot: "bg-rose-500/80",
-    text: "text-rose-600",
+    dot: "bg-danger/85",
+    text: "text-danger",
   },
   soon: {
     label: "近期",
-    dot: "bg-amber-500/75",
-    text: "text-amber-700/80",
+    dot: "bg-warning/80",
+    text: "text-warning",
   },
   normal: {
     label: "常规",
-    dot: "bg-neutral-300",
-    text: "text-neutral-500",
+    dot: "bg-fg-subtle",
+    text: "text-fg-muted",
   },
   none: {
     label: "无期限",
-    dot: "bg-neutral-200",
-    text: "text-neutral-300",
+    dot: "bg-fg-subtle/60",
+    text: "text-fg-subtle",
   },
 };
 
@@ -136,10 +136,10 @@ export const TASK_TYPE_META: Record<
     color: string;
   }
 > = {
-  feature: { label: "Feature", color: "text-neutral-400" },
-  bug: { label: "Bug", color: "text-rose-500/80" },
-  debt: { label: "Debt", color: "text-emerald-600/80" },
-  decision: { label: "Decision", color: "text-neutral-400" },
+  feature: { label: "Feature", color: "text-type-feature" },
+  bug: { label: "Bug", color: "text-type-bug" },
+  debt: { label: "Debt", color: "text-type-debt" },
+  decision: { label: "Decision", color: "text-type-decision" },
 };
 
 export const QUADRANT_META: Record<
@@ -153,22 +153,22 @@ export const QUADRANT_META: Record<
   Q1: {
     code: "Q1",
     title: "Q1 重要 · 紧急",
-    text: "text-neutral-900 font-medium",
+    text: "text-fg font-medium",
   },
   Q2: {
     code: "Q2",
     title: "Q2 重要 · 不紧急",
-    text: "text-neutral-400",
+    text: "text-fg-muted",
   },
   Q3: {
     code: "Q3",
     title: "Q3 不重要 · 紧急",
-    text: "text-neutral-400",
+    text: "text-fg-muted",
   },
   Q4: {
     code: "Q4",
     title: "Q4 不重要 · 不紧急",
-    text: "text-neutral-400",
+    text: "text-fg-muted",
   },
 };
 

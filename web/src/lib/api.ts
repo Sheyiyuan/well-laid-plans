@@ -31,6 +31,10 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return err instanceof DOMException && err.name === "AbortError";
+}
+
 export function isUnauthorizedError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 401;
 }
@@ -135,7 +139,10 @@ function normalizeTask(raw: Task): Task {
   };
 }
 
-function buildQueryParams(filters: Partial<FilterState>): string {
+function buildQueryParams(
+  filters: Partial<FilterState>,
+  extra?: { compact?: boolean; limit?: number; offset?: number }
+): string {
   const params = new URLSearchParams();
   if (filters.projectId) params.set("projectId", filters.projectId);
   if (filters.bucket) params.set("bucket", filters.bucket);
@@ -150,6 +157,9 @@ function buildQueryParams(filters: Partial<FilterState>): string {
   if (filters.q?.trim()) params.set("q", filters.q.trim());
   if (filters.unblockedOnly) params.set("unblockedOnly", "true");
   if (filters.archived) params.set("archived", filters.archived);
+  if (extra?.compact) params.set("compact", "1");
+  if (extra?.limit !== undefined) params.set("limit", String(extra.limit));
+  if (extra?.offset !== undefined) params.set("offset", String(extra.offset));
   const qs = params.toString();
   return qs ? `?${qs}` : "";
 }
@@ -178,20 +188,41 @@ export const api = {
     });
   },
 
-  async getTasks(filters: Partial<FilterState>): Promise<TasksResponse> {
-    const qs = buildQueryParams(filters);
-    const res = await request<TasksResponse>(`/api/tasks${qs}`);
+  async getTasks(
+    filters: Partial<FilterState>,
+    opts?: { compact?: boolean; limit?: number; offset?: number; signal?: AbortSignal }
+  ): Promise<TasksResponse> {
+    const compact = opts?.compact ?? true;
+    const qs = buildQueryParams(filters, {
+      compact,
+      limit: opts?.limit,
+      offset: opts?.offset,
+    });
+    const res = await request<TasksResponse>(`/api/tasks${qs}`, {
+      signal: opts?.signal,
+    });
     return {
       tasks: (res.tasks ?? []).map(normalizeTask),
+      total: res.total,
+      hasMore: res.hasMore,
       tags: res.tags ?? [],
       epics: res.epics ?? [],
     };
   },
 
-  async getArchivedTasks(q?: string): Promise<Task[]> {
-    const qs = buildQueryParams({ archived: "only", q });
-    const res = await request<TasksResponse>(`/api/tasks${qs}`);
+  async getArchivedTasks(q?: string, signal?: AbortSignal): Promise<Task[]> {
+    const qs = buildQueryParams({ archived: "only", q }, { compact: true });
+    const res = await request<TasksResponse>(`/api/tasks${qs}`, { signal });
     return (res.tasks ?? []).map(normalizeTask);
+  },
+
+  async getArchivedCount(signal?: AbortSignal): Promise<number> {
+    const qs = buildQueryParams(
+      { archived: "only" },
+      { compact: true, limit: 1 }
+    );
+    const res = await request<TasksResponse>(`/api/tasks${qs}`, { signal });
+    return typeof res.total === "number" ? res.total : (res.tasks ?? []).length;
   },
 
   async getTaskDetail(
@@ -249,9 +280,14 @@ export const api = {
     );
   },
 
-  async getDigest(filters: Partial<FilterState>): Promise<Digest> {
+  async getDigest(
+    filters: Partial<FilterState>,
+    signal?: AbortSignal
+  ): Promise<Digest> {
     const qs = buildQueryParams(filters);
-    const res = await request<{ digest: Digest }>(`/api/digest${qs}`);
+    const res = await request<{ digest: Digest }>(`/api/digest${qs}`, {
+      signal,
+    });
     return {
       ...res.digest,
       recommended: res.digest.recommended
@@ -325,7 +361,6 @@ export const api = {
     await request<{ ok: boolean }>("/api/auth/password", {
       method: "POST",
       body: JSON.stringify({ currentPassword, newPassword }),
-      skipUnauthorized: true,
     });
   },
 

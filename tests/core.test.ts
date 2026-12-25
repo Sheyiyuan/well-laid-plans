@@ -765,8 +765,8 @@ test("Security: CORS allowlist, session-only admin boundaries, login rate limiti
     )[0];
     assert.notEqual(keyRow3.lastUsedAt, staleTime);
 
-    // Login rate limiting: 5 failures -> 6th returns 429 (both by username and by IP)
-    for (let i = 0; i < 5; i += 1) {
+    // Login rate limiting: 5 failures per (ip, user) -> 6th returns 429; 20 failures IP-wide -> 21st returns 429
+    for (let i = 0; i < 20; i += 1) {
       const failRes = await app.request("/api/auth/login", {
         method: "POST",
         headers: {

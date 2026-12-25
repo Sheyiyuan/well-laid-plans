@@ -134,10 +134,20 @@ export function CreateTaskDialog({
             className="h-9 text-[14px] font-medium"
           />
 
+          {projects.length === 0 && (
+            <div className="rounded-md border border-line-strong bg-surface-secondary px-3 py-2 text-[12px] text-fg-secondary">
+              当前还没有项目，请先在左侧边栏新建一个项目后再创建需求。
+            </div>
+          )}
+
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-            <Select value={projectId} onValueChange={setProjectId}>
+            <Select
+              value={projectId}
+              onValueChange={setProjectId}
+              disabled={projects.length === 0}
+            >
               <SelectTrigger>
-                <SelectValue placeholder="项目" />
+                <SelectValue placeholder={projects.length === 0 ? "暂无项目" : "项目"} />
               </SelectTrigger>
               <SelectContent>
                 {projects.map((p) => (
@@ -264,7 +274,7 @@ export function CreateTaskDialog({
             className="min-h-[88px]"
           />
 
-          <div className="h-5 truncate text-[12px] font-medium text-rose-600">
+          <div className="h-5 truncate text-[12px] font-medium text-danger">
             {error}
           </div>
 

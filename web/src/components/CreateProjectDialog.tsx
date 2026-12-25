@@ -106,7 +106,7 @@ export function CreateProjectDialog({
                 className={cn(
                   "h-6 w-6 rounded-full transition-transform duration-150 cursor-pointer",
                   color === hex
-                    ? "scale-110 ring-2 ring-offset-2 ring-[#1D1D1F]"
+                    ? "scale-110 ring-2 ring-offset-2 ring-offset-surface-elevated ring-fg"
                     : "hover:scale-105"
                 )}
                 style={{ backgroundColor: hex }}
@@ -114,7 +114,7 @@ export function CreateProjectDialog({
             ))}
           </div>
 
-          <div className="h-5 truncate text-[12px] font-medium text-rose-600">
+          <div className="h-5 truncate text-[12px] font-medium text-danger">
             {error}
           </div>
 

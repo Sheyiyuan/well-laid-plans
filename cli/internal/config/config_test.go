@@ -65,7 +65,29 @@ func TestSaveLoadAndPrecedence(t *testing.T) {
 		t.Fatalf("expected env key, got %q (%s)", eff.APIKey, eff.KeySource)
 	}
 
-	// Flags override env
+	// Explicit -l/--login (opts.Profile) overrides WLP_URL / WLP_API_KEY env vars
+	eff, err = Resolve(ResolveOptions{
+		Profile: "default",
+	})
+	if err != nil {
+		t.Fatalf("Resolve with explicit profile failed: %v", err)
+	}
+	if eff.Profile != "default" || eff.ProfileSource != "flag" {
+		t.Fatalf("expected flag profile default, got %s (%s)", eff.Profile, eff.ProfileSource)
+	}
+	if eff.URL != "http://localhost:18609" || eff.URLSource != "file" {
+		t.Fatalf("expected default profile URL to override env, got %q (%s)", eff.URL, eff.URLSource)
+	}
+	if eff.APIKey != "wlp_default_key_1234" || eff.KeySource != "file" {
+		t.Fatalf("expected default profile key to override env, got %q (%s)", eff.APIKey, eff.KeySource)
+	}
+
+	// Unknown explicit -l/--login returns ErrProfileNotFound
+	if _, err := Resolve(ResolveOptions{Profile: "does-not-exist"}); err == nil {
+		t.Fatal("expected error for unknown explicit profile")
+	}
+
+	// Flags override env and profile
 	eff, err = Resolve(ResolveOptions{
 		URL:     "https://flag.example.com/",
 		APIKey:  "wlp_flag_key_0000",

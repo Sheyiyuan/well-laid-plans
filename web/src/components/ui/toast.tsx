@@ -97,12 +97,12 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
             <div
               key={item.id}
               role={item.variant === "error" ? "alert" : "status"}
-              className="pointer-events-auto flex max-w-[min(420px,calc(100vw-2rem))] items-center gap-2 rounded-lg border border-neutral-200/90 bg-white px-3.5 py-2 text-[12.5px] font-medium text-neutral-800 shadow-[0_8px_24px_rgba(0,0,0,0.08)] animate-[slate-pop-in_150ms_cubic-bezier(0.16,1,0.3,1)]"
+              className="pointer-events-auto flex max-w-[min(420px,calc(100vw-2rem))] items-center gap-2 rounded-lg border border-line-strong bg-surface-elevated px-3.5 py-2 text-[12.5px] font-medium text-fg shadow-[var(--wlp-shadow-sm)] animate-[slate-pop-in_150ms_cubic-bezier(0.16,1,0.3,1)]"
             >
               {item.variant === "error" ? (
-                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-500/85" />
+                <AlertCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
               ) : (
-                <Check className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                <Check className="h-3.5 w-3.5 shrink-0 text-success" />
               )}
               <span className="min-w-0 break-words leading-snug">
                 {item.message}
@@ -111,7 +111,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
                 type="button"
                 onClick={() => dismiss(item.id)}
                 aria-label="关闭提示"
-                className="ml-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-neutral-300 transition-colors hover:text-neutral-700 cursor-pointer"
+                className="ml-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-fg-subtle transition-colors hover:text-fg cursor-pointer"
               >
                 <X className="h-3 w-3" />
               </button>

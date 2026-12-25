@@ -1,6 +1,7 @@
 node_modules
 dist
 data
+cli/bin/
 .wrangler
 .dev.vars
 *.db

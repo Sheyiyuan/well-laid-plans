@@ -14,6 +14,7 @@ import { ToastProvider, useToast } from "@/components/ui/toast";
 import {
   api,
   getErrorMessage,
+  isAbortError,
   isUnauthorizedError,
   setUnauthorizedListener,
 } from "@/lib/api";
@@ -64,7 +65,11 @@ function AppShell() {
 
   const [projects, setProjects] = useState<Project[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [allTasksIndex, setAllTasksIndex] = useState<Task[]>([]);
   const [archivedCount, setArchivedCount] = useState(0);
+  const tasksAbortRef = useRef<AbortController | null>(null);
+  const tasksSeqRef = useRef(0);
+  const indexSeqRef = useRef(0);
   const [globalCounts, setGlobalCounts] = useState<{
     total: number;
     byProject: Record<string, number>;
@@ -147,27 +152,58 @@ function AppShell() {
 
   const loadArchivedCount = useCallback(async () => {
     try {
-      const archived = await api.getArchivedTasks();
-      setArchivedCount(archived.length);
+      const count = await api.getArchivedCount();
+      setArchivedCount(count);
     } catch (err) {
-      if (!isUnauthorizedError(err)) {
+      if (!isUnauthorizedError(err) && !isAbortError(err)) {
         toast.error(getErrorMessage(err, "加载归档计数失败"));
       }
     }
   }, [toast]);
 
+  const loadAllTasksIndex = useCallback(async () => {
+    const seq = ++indexSeqRef.current;
+    try {
+      const res = await api.getTasks({}, { compact: true });
+      if (seq !== indexSeqRef.current) return;
+      setAllTasksIndex(res.tasks);
+      const byProject: Record<string, number> = {};
+      for (const t of res.tasks) {
+        byProject[t.projectId] = (byProject[t.projectId] ?? 0) + 1;
+      }
+      setGlobalCounts({ total: res.tasks.length, byProject });
+    } catch (err) {
+      if (!isUnauthorizedError(err) && !isAbortError(err)) {
+        // Silent fallback: visible tasks list still works
+      }
+    }
+  }, []);
+
   const loadTasksAndDigest = useCallback(
     async (currentFilters: FilterState) => {
+      tasksAbortRef.current?.abort();
+      const controller = new AbortController();
+      tasksAbortRef.current = controller;
+      const seq = ++tasksSeqRef.current;
+
       try {
         const [tasksRes, digestRes] = await Promise.all([
-          api.getTasks(currentFilters),
-          api.getDigest({
-            projectId: currentFilters.projectId,
-            tags: currentFilters.tags,
-            epic: currentFilters.epic,
-            q: currentFilters.q,
+          api.getTasks(currentFilters, {
+            compact: true,
+            signal: controller.signal,
           }),
+          api.getDigest(
+            {
+              projectId: currentFilters.projectId,
+              tags: currentFilters.tags,
+              epic: currentFilters.epic,
+              q: currentFilters.q,
+            },
+            controller.signal
+          ),
         ]);
+        if (seq !== tasksSeqRef.current) return;
+
         setTasks(tasksRes.tasks);
         setRawTags(tasksRes.tags);
         setRawEpics(tasksRes.epics);
@@ -180,6 +216,8 @@ function AppShell() {
           !currentFilters.epic &&
           !currentFilters.q?.trim();
         if (isUnfiltered) {
+          indexSeqRef.current += 1;
+          setAllTasksIndex(tasksRes.tasks);
           const byProject: Record<string, number> = {};
           for (const t of tasksRes.tasks) {
             byProject[t.projectId] = (byProject[t.projectId] ?? 0) + 1;
@@ -187,28 +225,57 @@ function AppShell() {
           setGlobalCounts({ total: tasksRes.tasks.length, byProject });
         }
       } catch (err) {
+        if (seq !== tasksSeqRef.current || isAbortError(err)) {
+          return;
+        }
         if (!isUnauthorizedError(err)) {
           toast.error(getErrorMessage(err, "加载需求失败"));
         }
       } finally {
-        setLoading(false);
+        if (seq === tasksSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [toast]
+  );
+
+  const isFiltered = Boolean(
+    filters.projectId ||
+      filters.bucket ||
+      filters.tags.length > 0 ||
+      filters.epic ||
+      filters.q?.trim()
   );
 
   const refreshAll = useCallback(() => {
     void loadProjects();
     void loadTasksAndDigest(filters);
     void loadArchivedCount();
+    if (isFiltered) {
+      void loadAllTasksIndex();
+    }
     setArchiveRefreshSignal((n) => n + 1);
-  }, [filters, loadProjects, loadTasksAndDigest, loadArchivedCount]);
+  }, [
+    filters,
+    isFiltered,
+    loadProjects,
+    loadTasksAndDigest,
+    loadArchivedCount,
+    loadAllTasksIndex,
+  ]);
+
+  const isFilteredRef = useRef(isFiltered);
+  isFilteredRef.current = isFiltered;
 
   useEffect(() => {
     if (!isAuthorized) return;
     void loadProjects();
     void loadArchivedCount();
-  }, [isAuthorized, loadProjects, loadArchivedCount]);
+    if (isFilteredRef.current) {
+      void loadAllTasksIndex();
+    }
+  }, [isAuthorized, loadProjects, loadArchivedCount, loadAllTasksIndex]);
 
   useEffect(() => {
     if (!isAuthorized) return;
@@ -218,7 +285,10 @@ function AppShell() {
       },
       filters.q ? 160 : 0
     );
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      tasksAbortRef.current?.abort();
+    };
   }, [isAuthorized, filters, loadTasksAndDigest]);
 
   useEffect(() => {
@@ -439,14 +509,18 @@ function AppShell() {
   async function handleCreateTask(input: CreateTaskInput) {
     const created = await api.createTask(input);
     setTasks((prev) => [created, ...prev]);
+    setAllTasksIndex((prev) => [created, ...prev]);
     void loadTasksAndDigest(filters);
     void loadProjects();
+    if (isFiltered) {
+      void loadAllTasksIndex();
+    }
   }
 
   const handlePatchTask = useCallback(
     async (code: string, patch: UpdateTaskInput): Promise<Task | null> => {
-      setTasks((prev) =>
-        prev.map((t) => {
+      const applyOptimistic = (list: Task[]) =>
+        list.map((t) => {
           if (t.code !== code) return t;
           const nextPriority = patch.priority ?? t.priority;
           const nextUrgency = patch.urgency ?? t.urgency;
@@ -455,13 +529,20 @@ function AppShell() {
             ...patch,
             quadrant: computeQuadrant(nextPriority, nextUrgency),
           };
-        })
-      );
+        });
+      setTasks(applyOptimistic);
+      setAllTasksIndex(applyOptimistic);
 
       try {
         const updated = await api.updateTask(code, patch);
         setTasks((prev) => prev.map((t) => (t.code === code ? updated : t)));
+        setAllTasksIndex((prev) =>
+          prev.map((t) => (t.code === code ? updated : t))
+        );
         void loadTasksAndDigest(filters);
+        if (isFiltered) {
+          void loadAllTasksIndex();
+        }
         if (patch.projectId !== undefined) {
           void loadProjects();
         }
@@ -471,10 +552,13 @@ function AppShell() {
           toast.error(getErrorMessage(err, "保存需求失败"));
         }
         void loadTasksAndDigest(filters);
+        if (isFiltered) {
+          void loadAllTasksIndex();
+        }
         return null;
       }
     },
-    [filters, loadProjects, loadTasksAndDigest, toast]
+    [filters, isFiltered, loadAllTasksIndex, loadProjects, loadTasksAndDigest, toast]
   );
 
   const handleArchiveTask = useCallback(
@@ -532,6 +616,7 @@ function AppShell() {
     setSelectedTaskCode(null);
     setProjects([]);
     setTasks([]);
+    setAllTasksIndex([]);
     setArchivedCount(0);
     setGlobalCounts({ total: 0, byProject: {} });
     setDigest(null);
@@ -545,7 +630,7 @@ function AppShell() {
   }
 
   if (!authChecked) {
-    return <div className="min-h-screen bg-white" />;
+    return <div className="min-h-screen bg-surface" />;
   }
 
   if (!isAuthorized) {
@@ -558,7 +643,7 @@ function AppShell() {
   }
 
   return (
-    <div className="flex min-h-screen bg-white text-[#111111]">
+    <div className="flex min-h-screen bg-surface text-fg">
       <Sidebar
         openDesktop={sidebarDesktopOpen}
         openMobile={sidebarMobileOpen}
@@ -603,7 +688,7 @@ function AppShell() {
         {viewMode === "matrix" ? (
           <main className="flex min-h-0 flex-1 flex-col">
             {loading && tasks.length === 0 ? (
-              <div className="flex-1 bg-white" />
+              <div className="flex-1 bg-surface" />
             ) : (
               <MatrixView
                 tasks={visibleTasks}
@@ -618,13 +703,14 @@ function AppShell() {
           <main className="flex-1 px-3 pb-10 sm:px-6">
             {loading && tasks.length === 0 ? (
               <div className="mt-4 space-y-2">
-                <div className="h-9 rounded-md bg-neutral-50 animate-pulse" />
-                <div className="h-9 rounded-md bg-neutral-50 animate-pulse" />
-                <div className="h-9 rounded-md bg-neutral-50 animate-pulse" />
+                <div className="h-9 rounded-md bg-surface-secondary animate-pulse" />
+                <div className="h-9 rounded-md bg-surface-secondary animate-pulse" />
+                <div className="h-9 rounded-md bg-surface-secondary animate-pulse" />
               </div>
             ) : (
               <TableView
                 tasks={visibleTasks}
+                allTasks={allTasksIndex.length > 0 ? allTasksIndex : tasks}
                 projectsById={projectsById}
                 groupByEpic={groupByEpic}
                 onSelectTask={handleOpenTask}
@@ -638,7 +724,7 @@ function AppShell() {
       <TaskDetailSheet
         taskCode={selectedTaskCode}
         initialTask={selectedTaskSeed}
-        allTasks={tasks}
+        allTasks={allTasksIndex.length > 0 ? allTasksIndex : tasks}
         projectsById={projectsById}
         onClose={() => setSelectedTaskCode(null)}
         onPatchTask={handlePatchTask}
@@ -673,6 +759,7 @@ function AppShell() {
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         username={authStatus?.username}
+        authDisabled={authStatus?.authDisabled}
         onDataChanged={refreshAll}
       />
     </div>

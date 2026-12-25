@@ -33,7 +33,7 @@ function SheetOverlay({
     <DialogPrimitive.Overlay
       data-slot="sheet-overlay"
       className={cn(
-        "slate-overlay fixed inset-0 z-50 bg-black/20 backdrop-blur-[1.5px]",
+        "slate-overlay fixed inset-0 z-50 bg-overlay backdrop-blur-[1.5px]",
         className
       )}
       {...props}
@@ -55,14 +55,14 @@ function SheetContent({
       <DialogPrimitive.Content
         data-slot="sheet-content"
         className={cn(
-          "slate-sheet-right fixed inset-y-0 right-0 z-50 flex h-full w-full max-w-[600px] flex-col border-l border-black/[0.08] bg-white shadow-[-16px_0_48px_rgba(0,0,0,0.10)] focus:outline-none",
+          "slate-sheet-right fixed inset-y-0 right-0 z-50 flex h-full w-full max-w-[600px] flex-col border-l border-line-strong bg-surface-elevated text-fg shadow-[var(--wlp-shadow-sheet)] focus:outline-none",
           className
         )}
         {...props}
       >
         {children}
         {!hideClose && (
-          <DialogPrimitive.Close className="absolute right-4 top-4 inline-flex h-7 w-7 items-center justify-center rounded-lg text-[#86868B] transition-colors hover:bg-black/[0.05] hover:text-[#1D1D1F] focus:outline-none cursor-pointer">
+          <DialogPrimitive.Close className="absolute right-4 top-4 inline-flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg focus:outline-none cursor-pointer">
             <X className="h-4 w-4" />
             <span className="sr-only">Close</span>
           </DialogPrimitive.Close>
@@ -92,7 +92,7 @@ function SheetTitle({
   return (
     <DialogPrimitive.Title
       data-slot="sheet-title"
-      className={cn("text-base font-semibold text-[#1D1D1F]", className)}
+      className={cn("text-base font-semibold text-fg", className)}
       {...props}
     />
   );
@@ -105,7 +105,7 @@ function SheetDescription({
   return (
     <DialogPrimitive.Description
       data-slot="sheet-description"
-      className={cn("text-xs text-[#86868B]", className)}
+      className={cn("text-xs text-fg-muted", className)}
       {...props}
     />
   );

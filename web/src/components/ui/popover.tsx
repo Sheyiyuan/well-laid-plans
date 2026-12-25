@@ -25,7 +25,7 @@ function PopoverContent({
         align={align}
         sideOffset={sideOffset}
         className={cn(
-          "slate-popover z-50 w-72 rounded-lg border border-neutral-200/80 bg-white p-2.5 text-neutral-900 shadow-[0_8px_24px_rgba(0,0,0,0.08)] outline-none",
+          "slate-popover z-50 w-72 rounded-lg border border-line-strong bg-surface-elevated p-2.5 text-fg shadow-[var(--wlp-shadow-sm)] outline-none",
           className
         )}
         {...props}

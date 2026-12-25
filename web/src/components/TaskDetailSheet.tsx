@@ -124,11 +124,17 @@ export function TaskDetailSheet({
   const confirm = useConfirm();
   const toast = useToast();
   const savedDraftRef = useRef<SavedDraft | null>(null);
+  const dirtyFieldsRef = useRef<Set<"title" | "epic" | "nextAction" | "detailMd">>(
+    new Set()
+  );
   const [detailTask, setDetailTask] = useState<Task | null>(
     initialTask ?? null
   );
   const [notes, setNotes] = useState<TaskNote[]>([]);
   const [loading, setLoading] = useState(false);
+  const [detailLoaded, setDetailLoaded] = useState(
+    Boolean(initialTask && initialTask.detailMd !== undefined)
+  );
 
   // Editable draft fields
   const [title, setTitle] = useState("");
@@ -167,20 +173,29 @@ export function TaskDetailSheet({
     if (!taskCode) {
       setDetailTask(null);
       setNotes([]);
+      setDetailLoaded(false);
       savedDraftRef.current = null;
+      dirtyFieldsRef.current.clear();
       return;
     }
 
     let cancelled = false;
+    dirtyFieldsRef.current.clear();
+    const hasInitialDetail = Boolean(
+      initialTask &&
+        initialTask.code === taskCode &&
+        initialTask.detailMd !== undefined
+    );
+    setDetailLoaded(hasInitialDetail);
     setLoading(true);
 
     if (initialTask && initialTask.code === taskCode) {
-      const seedMd = initialTask.detailMd ?? initialTask.description ?? "";
+      const seedMd = hasInitialDetail ? (initialTask.detailMd ?? "") : "";
       setTitle(initialTask.title);
       setEpic(initialTask.epic ?? "");
       setNextAction(initialTask.nextAction ?? "");
       setDetailMd(seedMd);
-      setDescTab(seedMd.trim() ? "preview" : "edit");
+      setDescTab(hasInitialDetail && !seedMd.trim() ? "edit" : "preview");
       savedDraftRef.current = {
         code: initialTask.code,
         title: initialTask.title,
@@ -188,6 +203,13 @@ export function TaskDetailSheet({
         nextAction: (initialTask.nextAction ?? "").trim(),
         detailMd: seedMd,
       };
+    } else {
+      setTitle("");
+      setEpic("");
+      setNextAction("");
+      setDetailMd("");
+      setDescTab("preview");
+      savedDraftRef.current = null;
     }
 
     api
@@ -195,19 +217,54 @@ export function TaskDetailSheet({
       .then(({ task, notes: fetchedNotes }) => {
         if (cancelled) return;
         const md = task.detailMd ?? task.description ?? "";
-        setDetailTask(task);
+        const dirty = dirtyFieldsRef.current;
+        setDetailTask((prev) => {
+          if (prev?.code === task.code && dirty.size > 0) {
+            return {
+              ...task,
+              ...(dirty.has("title") ? { title: prev.title } : {}),
+              ...(dirty.has("epic") ? { epic: prev.epic } : {}),
+              ...(dirty.has("nextAction")
+                ? { nextAction: prev.nextAction }
+                : {}),
+              ...(dirty.has("detailMd") ? { detailMd: prev.detailMd } : {}),
+            };
+          }
+          return task;
+        });
         setNotes(fetchedNotes);
-        setTitle(task.title);
-        setEpic(task.epic ?? "");
-        setNextAction(task.nextAction ?? "");
-        setDetailMd(md);
-        setDescTab(md.trim() ? "preview" : "edit");
+        if (!dirty.has("title")) {
+          setTitle(task.title);
+        }
+        if (!dirty.has("epic")) {
+          setEpic(task.epic ?? "");
+        }
+        if (!dirty.has("nextAction")) {
+          setNextAction(task.nextAction ?? "");
+        }
+        if (!dirty.has("detailMd")) {
+          setDetailMd(md);
+          setDescTab(md.trim() ? "preview" : "edit");
+        }
+        setDetailLoaded(true);
+        const prevSaved =
+          savedDraftRef.current?.code === task.code
+            ? savedDraftRef.current
+            : null;
         savedDraftRef.current = {
           code: task.code,
-          title: task.title,
-          epic: task.epic ?? null,
-          nextAction: (task.nextAction ?? "").trim(),
-          detailMd: md,
+          title:
+            prevSaved && dirty.has("title") ? prevSaved.title : task.title,
+          epic:
+            prevSaved && dirty.has("epic")
+              ? prevSaved.epic
+              : (task.epic ?? null),
+          nextAction:
+            prevSaved && dirty.has("nextAction")
+              ? prevSaved.nextAction
+              : (task.nextAction ?? "").trim(),
+          detailMd:
+            prevSaved && dirty.has("detailMd") ? prevSaved.detailMd : md,
         };
       })
       .catch((err) => {
@@ -341,6 +398,7 @@ export function TaskDetailSheet({
   }
 
   function handleSaveDetailMd() {
+    if (!detailLoaded) return;
     const saved = getBaselineDraft();
     if (!liveTask || !saved) return;
     if (saved.detailMd !== detailMd) {
@@ -348,7 +406,7 @@ export function TaskDetailSheet({
     }
   }
 
-  function flushPendingDrafts() {
+  async function flushPendingDrafts(): Promise<void> {
     const saved = getBaselineDraft();
     if (!liveTask || !saved) return;
     const patch: UpdateTaskInput = {};
@@ -364,16 +422,16 @@ export function TaskDetailSheet({
     if (nextAct !== saved.nextAction) {
       patch.nextAction = nextAct;
     }
-    if (detailMd !== saved.detailMd) {
+    if (detailLoaded && detailMd !== saved.detailMd) {
       patch.detailMd = detailMd;
     }
     if (Object.keys(patch).length > 0) {
-      void patchField(patch);
+      await patchField(patch);
     }
   }
 
-  function handleRequestClose() {
-    flushPendingDrafts();
+  async function handleRequestClose() {
+    await flushPendingDrafts();
     onClose();
   }
 
@@ -469,7 +527,7 @@ export function TaskDetailSheet({
 
   async function handleArchive() {
     if (!liveTask) return;
-    flushPendingDrafts();
+    await flushPendingDrafts();
     const ok = await onArchiveTask(liveTask.code, true);
     if (ok) onClose();
   }
@@ -500,11 +558,13 @@ export function TaskDetailSheet({
   return (
     <Sheet
       open={Boolean(taskCode)}
-      onOpenChange={(open) => !open && handleRequestClose()}
+      onOpenChange={(open) => {
+        if (!open) void handleRequestClose();
+      }}
     >
       <SheetContent
         hideClose
-        className="w-full sm:max-w-[560px] border-l border-neutral-200/80 bg-white p-0 shadow-[-12px_0_36px_rgba(0,0,0,0.06)]"
+        className="w-full sm:max-w-[560px] border-l border-line-strong bg-surface-elevated p-0 shadow-[var(--wlp-shadow-sheet)]"
       >
         <SheetTitle className="sr-only">
           {liveTask ? `${liveTask.code} ${liveTask.title}` : "Task"}
@@ -516,10 +576,10 @@ export function TaskDetailSheet({
         {liveTask && (
           <div className="flex h-full flex-col">
             {/* Top header */}
-            <div className="flex items-center justify-between gap-2 border-b border-neutral-200/70 px-5 py-3">
+            <div className="flex items-center justify-between gap-2 border-b border-line px-5 py-3">
               <div className="flex items-center gap-2.5 min-w-0">
                 {project && (
-                  <span className="inline-flex items-center gap-1.5 text-[12px] text-neutral-500">
+                  <span className="inline-flex items-center gap-1.5 text-[12px] text-fg-muted">
                     <span
                       className="h-1.5 w-1.5 rounded-full opacity-75"
                       style={{ backgroundColor: project.color || "#52525B" }}
@@ -529,15 +589,15 @@ export function TaskDetailSheet({
                     </span>
                   </span>
                 )}
-                <span className="font-mono text-[12px] text-neutral-400">
+                <span className="font-mono text-[12px] text-fg-muted">
                   {liveTask.code}
                 </span>
                 <QuadrantPill quadrant={quadrant} />
                 {liveTask.isBlocked && (
-                  <Lock className="h-3 w-3 text-rose-500/80" />
+                  <Lock className="h-3 w-3 text-danger" />
                 )}
                 {liveTask.archivedAt && (
-                  <span className="text-[11.5px] font-medium text-neutral-400">
+                  <span className="text-[11.5px] font-medium text-fg-muted">
                     已归档
                   </span>
                 )}
@@ -553,7 +613,7 @@ export function TaskDetailSheet({
                           variant="ghost"
                           onClick={() => void handleRestore()}
                           aria-label="恢复"
-                          className="text-neutral-400 hover:text-neutral-950"
+                          className="text-fg-muted hover:text-fg"
                         >
                           <ArchiveRestore className="h-3.5 w-3.5" />
                         </Button>
@@ -568,7 +628,7 @@ export function TaskDetailSheet({
                           variant="ghost"
                           onClick={() => void handleDelete()}
                           aria-label="永久删除"
-                          className="text-neutral-400 hover:text-rose-600"
+                          className="text-fg-muted hover:text-danger"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </Button>
@@ -584,7 +644,7 @@ export function TaskDetailSheet({
                         variant="ghost"
                         onClick={() => void handleArchive()}
                         aria-label="归档"
-                        className="text-neutral-400 hover:text-neutral-950"
+                        className="text-fg-muted hover:text-fg"
                       >
                         <Archive className="h-3.5 w-3.5" />
                       </Button>
@@ -596,9 +656,9 @@ export function TaskDetailSheet({
                 <Button
                   size="icon-sm"
                   variant="ghost"
-                  onClick={handleRequestClose}
+                  onClick={() => void handleRequestClose()}
                   aria-label="关闭"
-                  className="text-neutral-400 hover:text-neutral-900"
+                  className="text-fg-muted hover:text-fg"
                 >
                   <X className="h-4 w-4" />
                 </Button>
@@ -606,12 +666,12 @@ export function TaskDetailSheet({
             </div>
 
             {/* Flat inline property strip */}
-            <div className="flex flex-wrap items-center gap-2 border-b border-neutral-200/70 px-5 py-2">
+            <div className="flex flex-wrap items-center gap-2 border-b border-line px-5 py-2">
               <Select
                 value={liveTask.bucket}
                 onValueChange={(v) => void patchField({ bucket: v as Bucket })}
               >
-                <SelectTrigger className="h-7 w-auto border-transparent bg-transparent px-1.5 hover:bg-neutral-100">
+                <SelectTrigger className="h-7 w-auto border-transparent bg-transparent px-1.5 hover:bg-surface-hover">
                   <SelectValue>
                     <BucketPill bucket={liveTask.bucket} />
                   </SelectValue>
@@ -628,7 +688,7 @@ export function TaskDetailSheet({
                 </SelectContent>
               </Select>
 
-              <span className="h-3 w-px bg-neutral-200" />
+              <span className="h-3 w-px bg-line-strong" />
 
               <Select
                 value={liveTask.priority}
@@ -636,7 +696,7 @@ export function TaskDetailSheet({
                   void patchField({ priority: v as Priority })
                 }
               >
-                <SelectTrigger className="h-7 w-auto border-transparent bg-transparent px-1.5 hover:bg-neutral-100">
+                <SelectTrigger className="h-7 w-auto border-transparent bg-transparent px-1.5 hover:bg-surface-hover">
                   <SelectValue>
                     <PriorityPill priority={liveTask.priority} />
                   </SelectValue>
@@ -658,7 +718,7 @@ export function TaskDetailSheet({
                 </SelectContent>
               </Select>
 
-              <span className="h-3 w-px bg-neutral-200" />
+              <span className="h-3 w-px bg-line-strong" />
 
               <Select
                 value={liveTask.urgency}
@@ -666,7 +726,7 @@ export function TaskDetailSheet({
                   void patchField({ urgency: v as Urgency })
                 }
               >
-                <SelectTrigger className="h-7 w-auto border-transparent bg-transparent px-1.5 hover:bg-neutral-100">
+                <SelectTrigger className="h-7 w-auto border-transparent bg-transparent px-1.5 hover:bg-surface-hover">
                   <SelectValue>
                     <UrgencyPill urgency={liveTask.urgency} />
                   </SelectValue>
@@ -688,15 +748,15 @@ export function TaskDetailSheet({
                 </SelectContent>
               </Select>
 
-              <span className="h-3 w-px bg-neutral-200" />
+              <span className="h-3 w-px bg-line-strong" />
 
               <Select
                 value={liveTask.type}
                 onValueChange={(v) => void patchField({ type: v as TaskType })}
               >
-                <SelectTrigger className="h-7 w-auto border-transparent bg-transparent px-1.5 hover:bg-neutral-100">
+                <SelectTrigger className="h-7 w-auto border-transparent bg-transparent px-1.5 hover:bg-surface-hover">
                   <SelectValue>
-                    <span className="inline-flex items-center gap-1.5 text-[12px] text-neutral-700">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] text-fg-secondary">
                       <TaskTypeIcon type={liveTask.type} className="h-3 w-3" />
                       {TASK_TYPE_META[liveTask.type].label}
                     </span>
@@ -721,53 +781,59 @@ export function TaskDetailSheet({
               <input
                 type="text"
                 value={title}
-                onChange={(e) => setTitle(e.target.value)}
+                onChange={(e) => {
+                  dirtyFieldsRef.current.add("title");
+                  setTitle(e.target.value);
+                }}
                 onBlur={handleSaveTitle}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.currentTarget.blur();
                   }
                 }}
-                className="w-full bg-transparent text-[17px] font-semibold tracking-tight text-neutral-950 placeholder:text-neutral-300 focus:outline-none"
+                className="w-full bg-transparent text-[17px] font-semibold tracking-tight text-fg placeholder:text-fg-subtle focus:outline-none"
                 placeholder="标题"
               />
 
               {/* Flat Metadata Rows */}
-              <div className="divide-y divide-neutral-100 border-y border-neutral-200/70">
+              <div className="divide-y divide-line border-y border-line">
                 {/* Epic */}
                 <div className="flex items-center gap-3 py-2">
-                  <span className="w-12 shrink-0 text-[12px] text-neutral-400">
+                  <span className="w-12 shrink-0 text-[12px] text-fg-muted">
                     系列
                   </span>
                   <input
                     type="text"
                     value={epic}
-                    onChange={(e) => setEpic(e.target.value)}
+                    onChange={(e) => {
+                      dirtyFieldsRef.current.add("epic");
+                      setEpic(e.target.value);
+                    }}
                     onBlur={handleSaveEpic}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") e.currentTarget.blur();
                     }}
                     placeholder="—"
-                    className="h-6.5 flex-1 rounded-md bg-transparent px-1.5 text-[12.5px] text-neutral-800 placeholder:text-neutral-300 hover:bg-neutral-50 focus:bg-neutral-50 focus:outline-none"
+                    className="h-6.5 flex-1 rounded-md bg-transparent px-1.5 text-[12.5px] text-fg placeholder:text-fg-subtle hover:bg-surface-hover/60 focus:bg-surface-hover/60 focus:outline-none"
                   />
                 </div>
 
                 {/* Tags */}
                 <div className="flex items-start gap-3 py-2">
-                  <span className="w-12 shrink-0 pt-0.5 text-[12px] text-neutral-400">
+                  <span className="w-12 shrink-0 pt-0.5 text-[12px] text-fg-muted">
                     标签
                   </span>
                   <div className="flex flex-1 flex-wrap items-center gap-x-2.5 gap-y-1">
                     {liveTask.tags.map((tag) => (
                       <span
                         key={tag}
-                        className="inline-flex items-center gap-1 text-[12px] text-neutral-700"
+                        className="inline-flex items-center gap-1 text-[12px] text-fg-secondary"
                       >
                         <span>#{tag}</span>
                         <button
                           type="button"
                           onClick={() => handleRemoveTag(tag)}
-                          className="text-neutral-300 hover:text-neutral-900 cursor-pointer"
+                          className="text-fg-subtle hover:text-fg cursor-pointer"
                         >
                           <X className="h-2.5 w-2.5" />
                         </button>
@@ -779,22 +845,25 @@ export function TaskDetailSheet({
                       onChange={(e) => setTagInput(e.target.value)}
                       onKeyDown={handleAddTag}
                       placeholder="+ 标签"
-                      className="h-6 w-20 rounded-md bg-transparent px-1 text-[12px] text-neutral-800 placeholder:text-neutral-300 focus:bg-neutral-50 focus:outline-none"
+                      className="h-6 w-20 rounded-md bg-transparent px-1 text-[12px] text-fg placeholder:text-fg-subtle focus:bg-surface-hover/60 focus:outline-none"
                     />
                   </div>
                 </div>
 
                 {/* Dependencies (Internal Tasks + External Blockers) */}
                 <div className="flex items-start gap-3 py-2">
-                  <span className="w-12 shrink-0 pt-0.5 text-[12px] text-neutral-400">
+                  <span className="w-12 shrink-0 pt-0.5 text-[12px] text-fg-muted">
                     依赖
                   </span>
                   <div className="flex flex-1 flex-wrap items-center gap-2">
                     {liveTask.dependsOn.map((dep) => {
-                      const depTask = allTasks.find((t) => t.code === dep);
-                      const isCancelled = (
-                        liveTask.cancelledDeps ?? []
-                      ).includes(dep);
+                      const depUpper = dep.toUpperCase();
+                      const depTask = allTasks.find(
+                        (t) => t.code.toUpperCase() === depUpper
+                      );
+                      const isCancelled = (liveTask.cancelledDeps ?? []).some(
+                        (c) => c.toUpperCase() === depUpper
+                      );
                       const isExternal = !depTask && !isCancelled;
                       const resolved = depTask?.bucket === "done";
                       return (
@@ -805,16 +874,16 @@ export function TaskDetailSheet({
                             "inline-flex items-center gap-1 text-[11.5px]",
                             !isExternal && "font-mono",
                             isCancelled || resolved
-                              ? "text-neutral-400 line-through"
+                              ? "text-fg-muted line-through"
                               : isExternal
-                                ? "text-amber-700/90"
-                                : "text-rose-600/85"
+                                ? "text-warning"
+                                : "text-danger"
                           )}
                         >
                           {isCancelled ? (
                             <Tooltip>
                               <TooltipTrigger asChild>
-                                <span className="inline-flex items-center text-amber-500">
+                                <span className="inline-flex items-center text-warning">
                                   <AlertTriangle className="h-2.5 w-2.5 shrink-0" />
                                 </span>
                               </TooltipTrigger>
@@ -829,7 +898,7 @@ export function TaskDetailSheet({
                           <button
                             type="button"
                             onClick={() => handleToggleDep(dep)}
-                            className="text-neutral-300 hover:text-neutral-900 cursor-pointer"
+                            className="text-fg-subtle hover:text-fg cursor-pointer"
                           >
                             <X className="h-2.5 w-2.5" />
                           </button>
@@ -841,7 +910,7 @@ export function TaskDetailSheet({
                       <PopoverTrigger asChild>
                         <button
                           type="button"
-                          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-neutral-400 hover:bg-neutral-100 hover:text-neutral-900 cursor-pointer"
+                          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-muted hover:bg-surface-hover hover:text-fg cursor-pointer"
                         >
                           <Plus className="h-3 w-3" />
                           <span>依赖</span>
@@ -883,9 +952,9 @@ export function TaskDetailSheet({
                                 handleToggleDep(depSearch.trim());
                                 setDepSearch("");
                               }}
-                              className="mb-1.5 flex w-full items-center gap-1.5 rounded-md bg-neutral-100/80 px-2 py-1.5 text-left text-xs text-neutral-800 transition-colors hover:bg-neutral-200/70 cursor-pointer"
+                              className="mb-1.5 flex w-full items-center gap-1.5 rounded-md bg-surface-secondary px-2 py-1.5 text-left text-xs text-fg transition-colors hover:bg-surface-hover cursor-pointer"
                             >
-                              <Globe className="h-3 w-3 shrink-0 text-amber-700/80" />
+                              <Globe className="h-3 w-3 shrink-0 text-warning" />
                               <span className="truncate">
                                 添加外部依赖「{depSearch.trim()}」
                               </span>
@@ -893,8 +962,8 @@ export function TaskDetailSheet({
                           )}
                         <div className="max-h-48 overflow-y-auto no-scrollbar space-y-0.5">
                           {candidateDeps.slice(0, 30).map((t) => {
-                            const selected = liveTask.dependsOn.includes(
-                              t.code
+                            const selected = liveTask.dependsOn.some(
+                              (d) => d.toUpperCase() === t.code.toUpperCase()
                             );
                             return (
                               <button
@@ -902,20 +971,20 @@ export function TaskDetailSheet({
                                 type="button"
                                 onClick={() => handleToggleDep(t.code)}
                                 className={cn(
-                                  "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-neutral-100 cursor-pointer",
-                                  selected && "bg-neutral-100 font-medium"
+                                  "flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-surface-hover cursor-pointer",
+                                  selected && "bg-surface-hover text-fg"
                                 )}
                               >
                                 <span className="flex items-center gap-1.5 min-w-0">
-                                  <span className="font-mono text-[11px] text-neutral-400 shrink-0">
+                                  <span className="font-mono text-[11px] text-fg-muted shrink-0">
                                     {t.code}
                                   </span>
-                                  <span className="truncate text-neutral-800">
+                                  <span className="truncate text-fg">
                                     {t.title}
                                   </span>
                                 </span>
                                 {selected && (
-                                  <Check className="h-3.5 w-3.5 text-neutral-900 shrink-0" />
+                                  <Check className="h-3.5 w-3.5 text-fg shrink-0" />
                                 )}
                               </button>
                             );
@@ -928,7 +997,7 @@ export function TaskDetailSheet({
 
                 {/* External Refs */}
                 <div className="flex items-start gap-3 py-2">
-                  <span className="w-12 shrink-0 pt-0.5 text-[12px] text-neutral-400">
+                  <span className="w-12 shrink-0 pt-0.5 text-[12px] text-fg-muted">
                     外链
                   </span>
                   <div className="flex flex-1 flex-wrap items-center gap-2">
@@ -940,17 +1009,17 @@ export function TaskDetailSheet({
                       return (
                         <span
                           key={`${ref.label}-${idx}`}
-                          className="inline-flex items-center gap-1 font-mono text-[11.5px] text-neutral-700"
+                          className="inline-flex items-center gap-1 font-mono text-[11.5px] text-fg-secondary"
                         >
                           {safeUrl ? (
                             <a
                               href={safeUrl}
                               target="_blank"
                               rel="noreferrer noopener"
-                              className="inline-flex items-center gap-1 underline-offset-2 hover:text-neutral-950 hover:underline"
+                              className="inline-flex items-center gap-1 underline-offset-2 hover:text-fg hover:underline"
                             >
                               <span>{ref.label}</span>
-                              <ExternalLink className="h-2.5 w-2.5 text-neutral-400" />
+                              <ExternalLink className="h-2.5 w-2.5 text-fg-muted" />
                             </a>
                           ) : (
                             <span>{ref.label}</span>
@@ -958,7 +1027,7 @@ export function TaskDetailSheet({
                           <button
                             type="button"
                             onClick={() => handleRemoveRef(idx)}
-                            className="text-neutral-300 hover:text-neutral-900 cursor-pointer"
+                            className="text-fg-subtle hover:text-fg cursor-pointer"
                           >
                             <X className="h-2.5 w-2.5" />
                           </button>
@@ -973,7 +1042,7 @@ export function TaskDetailSheet({
                       <PopoverTrigger asChild>
                         <button
                           type="button"
-                          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-neutral-400 hover:bg-neutral-100 hover:text-neutral-900 cursor-pointer"
+                          className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-fg-muted hover:bg-surface-hover hover:text-fg cursor-pointer"
                         >
                           <Link2 className="h-3 w-3" />
                           <span>链接</span>
@@ -1012,13 +1081,16 @@ export function TaskDetailSheet({
 
               {/* Next Action (multi-line compact Textarea) */}
               <div className="space-y-1.5">
-                <label className="text-[11.5px] font-medium text-neutral-400">
+                <label className="text-[11.5px] font-medium text-fg-muted">
                   下一步
                 </label>
                 <Textarea
                   rows={2}
                   value={nextAction}
-                  onChange={(e) => setNextAction(e.target.value)}
+                  onChange={(e) => {
+                    dirtyFieldsRef.current.add("nextAction");
+                    setNextAction(e.target.value);
+                  }}
                   onBlur={handleSaveNextAction}
                   placeholder="下一步动作"
                   className="min-h-[56px] resize-none text-[13px] leading-relaxed"
@@ -1028,15 +1100,19 @@ export function TaskDetailSheet({
               {/* Detail Markdown (detailMd) */}
               <div className="space-y-1.5">
                 <Tabs
-                  value={descTab}
-                  onValueChange={(v) => setDescTab(v as "edit" | "preview")}
+                  value={detailLoaded ? descTab : "preview"}
+                  onValueChange={(v) => {
+                    if (detailLoaded) setDescTab(v as "edit" | "preview");
+                  }}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-[11.5px] font-medium text-neutral-400">
+                    <span className="text-[11.5px] font-medium text-fg-muted">
                       详情
                     </span>
                     <TabsList>
-                      <TabsTrigger value="edit">编辑</TabsTrigger>
+                      <TabsTrigger value="edit" disabled={!detailLoaded}>
+                        编辑
+                      </TabsTrigger>
                       <TabsTrigger value="preview">预览</TabsTrigger>
                     </TabsList>
                   </div>
@@ -1044,7 +1120,11 @@ export function TaskDetailSheet({
                   <TabsContent value="edit" className="mt-1.5">
                     <Textarea
                       value={detailMd}
-                      onChange={(e) => setDetailMd(e.target.value)}
+                      disabled={!detailLoaded}
+                      onChange={(e) => {
+                        dirtyFieldsRef.current.add("detailMd");
+                        setDetailMd(e.target.value);
+                      }}
                       onBlur={handleSaveDetailMd}
                       placeholder="Markdown"
                       className="min-h-[150px] font-mono text-[12.5px] leading-relaxed"
@@ -1053,46 +1133,61 @@ export function TaskDetailSheet({
 
                   <TabsContent value="preview" className="mt-1.5">
                     <div
-                      onDoubleClick={() => setDescTab("edit")}
-                      className="min-h-[96px] rounded-md border border-neutral-200/70 bg-neutral-50/50 p-3"
+                      onDoubleClick={() => {
+                        if (detailLoaded) setDescTab("edit");
+                      }}
+                      className="min-h-[96px] rounded-md border border-line bg-surface-secondary/60 p-3"
                     >
-                      <MarkdownPreview content={detailMd} />
+                      {!detailLoaded ? (
+                        loading ? (
+                          <div className="space-y-2 py-1" aria-label="加载详情中">
+                            <div className="h-3.5 w-3/4 rounded bg-surface-hover animate-pulse" />
+                            <div className="h-3.5 w-1/2 rounded bg-surface-hover animate-pulse" />
+                          </div>
+                        ) : (
+                          <p className="text-[12.5px] text-fg-subtle">
+                            详情暂未加载
+                          </p>
+                        )
+                      ) : (
+                        <MarkdownPreview content={detailMd} />
+                      )}
                     </div>
                   </TabsContent>
                 </Tabs>
               </div>
 
               {/* Progress Notes Stream */}
-              <div className="space-y-2 border-t border-neutral-200/70 pt-4">
+              <div className="space-y-2 border-t border-line pt-4">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11.5px] font-medium text-neutral-400">
+                  <span className="text-[11.5px] font-medium text-fg-muted">
                     进展动态
                   </span>
-                  <span className="font-mono text-[11px] text-neutral-300 tabular-nums">
+                  <span className="font-mono text-[11px] text-fg-subtle tabular-nums">
                     {sortedNotes.length}
                   </span>
                 </div>
 
                 {loading && sortedNotes.length === 0 ? (
-                  <div className="h-8 rounded-md bg-neutral-100 animate-pulse" />
+                  <div className="h-8 rounded-md bg-surface-secondary animate-pulse" />
                 ) : (
-                  <div className="divide-y divide-neutral-100">
+                  <div className="divide-y divide-line">
                     {sortedNotes.map((note) => (
                       <div
                         key={note.id}
                         className="group flex items-start justify-between gap-2 py-2 text-[12.5px]"
                       >
-                        <p className="min-w-0 flex-1 whitespace-pre-wrap break-words leading-relaxed text-neutral-800">
+                        <p className="min-w-0 flex-1 whitespace-pre-wrap break-words leading-relaxed text-fg">
                           {note.content}
                         </p>
                         <div className="flex items-center gap-1 shrink-0 pt-0.5">
-                          <span className="font-mono text-[10.5px] text-neutral-400">
+                          <span className="font-mono text-[10.5px] text-fg-muted">
                             {formatRelativeTime(note.createdAt)}
                           </span>
                           <button
                             type="button"
                             onClick={() => void handleDeleteNote(note.id)}
-                            className="inline-flex h-5 w-5 items-center justify-center rounded text-neutral-300 opacity-0 transition-opacity hover:text-rose-600 group-hover:opacity-100 cursor-pointer"
+                            className="inline-flex h-5 w-5 items-center justify-center rounded text-fg-subtle opacity-0 transition-opacity hover:text-danger group-hover:opacity-100 cursor-pointer"
                           >
                             <X className="h-3 w-3" />
                           </button>
@@ -1107,13 +1202,13 @@ export function TaskDetailSheet({
             {/* Bottom Note Composer */}
             <form
               onSubmit={handleAddNote}
-              className="flex items-center gap-2 border-t border-neutral-200/70 bg-white px-5 py-3"
+              className="flex items-center gap-2 border-t border-line bg-surface-elevated px-5 py-3"
             >
               <Input
                 value={noteInput}
                 onChange={(e) => setNoteInput(e.target.value)}
                 placeholder="记录进展"
-                className="h-8 bg-neutral-50 border-neutral-200/70 focus:bg-white"
+                className="h-8 bg-surface-secondary border-line focus:bg-surface"
               />
               <Button
                 type="submit"
