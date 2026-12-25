@@ -16,6 +16,9 @@ This document defines the architecture, design constraints, and verification gat
   - `web/src/hooks/useWorkspace.ts`, `web/src/components/{matrix,detail,settings}/`: Workspace state/URL deep-link sync and modularized UI components.
 - `cli/`: Zero-dependency Go agent-native CLI (`wlp`), built with `CGO_ENABLED=0`.
 - `skills/well-laid-plans/SKILL.md`: User-facing companion Agent Skill for operating `wlp`.
+- `scripts/`: Cross-platform CLI install scripts (`install.sh` for Linux/macOS, `install.ps1` for Windows PowerShell) with SHA-256 verification.
+- `docs/`: Human deployment/operations manual (`docs/deployment.md`) and AI deployment/integration playbook (`docs/ai-guide.md`).
+- `.github/workflows/`: GitHub Actions CI (`ci.yml`) and tag release pipeline (`release.yml` for 6-platform `wlp` archives + GHCR multi-arch Docker image).
 - `tests/`: Automated backend, security, transaction, and MCP regression tests (`node:test`).
 - `assets/logo.svg`: Master vector brand logo (synced with `web/public/favicon.svg`).
 

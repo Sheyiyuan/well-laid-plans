@@ -5,8 +5,28 @@
 <h1 align="center">计划妥当 (Well-Laid Plans)</h1>
 
 <p align="center">
+  <a href="https://github.com/Sheyiyuan/well-laid-plans/actions/workflows/ci.yml">
+    <img src="https://github.com/Sheyiyuan/well-laid-plans/actions/workflows/ci.yml/badge.svg" alt="CI" />
+  </a>
+  <a href="https://github.com/Sheyiyuan/well-laid-plans/releases">
+    <img src="https://img.shields.io/github/v/release/Sheyiyuan/well-laid-plans?display_name=tag&label=Release" alt="Release" />
+  </a>
+  <a href="./LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" />
+  </a>
+</p>
+
+<p align="center">
   轻量、开源、AI 友好的自部署个人需求与排期面板。<br />
   一套 SQLite 代码同时适配 <strong>Docker (VPS)</strong> 与 <strong>Cloudflare Workers + D1</strong>，原生内置 <strong>Streamable HTTP MCP</strong>、零依赖 Go CLI（<code>wlp</code>）、四套主题与中英双语界面。
+</p>
+
+<p align="center">
+  <a href="docs/deployment.md"><strong>人类部署手册</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="docs/ai-guide.md"><strong>AI 接入与部署指南</strong></a>
+  &nbsp;&middot;&nbsp;
+  <a href="skills/well-laid-plans/SKILL.md"><strong>Agent Skill</strong></a>
 </p>
 
 <br />
@@ -42,9 +62,18 @@
 
 ### Docker Compose（VPS / NAS）
 
+支持直接使用预构建多架构镜像（`linux/amd64`、`linux/arm64`）或本地源码构建：
+
 ```bash
+# 方式 1：使用预构建 GHCR 镜像（推荐，在 docker-compose.yml 中启用 image 行后执行）
+# image: ghcr.io/sheyiyuan/well-laid-plans:latest
+docker compose pull && docker compose up -d
+
+# 方式 2：从本地源码构建
 docker compose up -d --build
 ```
+
+Linux 宿主机首次启动前建议执行 `mkdir -p data && chown -R 1000:1000 data`（容器以非 root 用户 `node` 运行）。完整生产配置、反向代理模板（Nginx / Caddy / Cloudflare Tunnel）与运维排障见 [人类部署手册](docs/deployment.md)。
 
 默认数据持久化至 `./data/well-laid-plans.db`（WAL 模式）。常用环境变量：
 
@@ -107,7 +136,29 @@ pnpm dev
 
 ### Go CLI（`wlp`）与 Agent Skill
 
-`cli/` 基于纯 Go 标准库构建，零第三方依赖，支持多实例管理、服务端分页、乐观锁（`--expected-updated-at`）、`--dry-run`、结构自省与非 TTY 自动 JSON 输出：
+`cli/` 基于纯 Go 标准库构建，零第三方依赖，支持多实例管理、服务端分页、乐观锁（`--expected-updated-at`）、`--dry-run`、结构自省与非 TTY 自动 JSON 输出。
+
+**一键安装预编译二进制（自动校验 SHA-256）：**
+
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/Sheyiyuan/well-laid-plans/main/scripts/install.sh | sh
+
+# 可选：指定版本或安装目录
+WLP_VERSION=v0.1.0 WLP_INSTALL_DIR="$HOME/.local/bin" \
+  sh -c "$(curl -fsSL https://raw.githubusercontent.com/Sheyiyuan/well-laid-plans/main/scripts/install.sh)"
+```
+
+```powershell
+# Windows (PowerShell 5.1+ / 7+)
+irm https://raw.githubusercontent.com/Sheyiyuan/well-laid-plans/main/scripts/install.ps1 | iex
+
+# 可选：指定版本或安装目录
+$env:WLP_VERSION="v0.1.0"; $env:WLP_INSTALL_DIR="$env:LOCALAPPDATA\Programs\wlp"
+irm https://raw.githubusercontent.com/Sheyiyuan/well-laid-plans/main/scripts/install.ps1 | iex
+```
+
+**源码编译与常用命令：**
 
 ```bash
 cd cli && make build          # 编译本机单二进制（交叉编译执行 ./build.sh）
@@ -122,7 +173,25 @@ wlp digest -l your-domain.example
 wlp schema task.add
 ```
 
-配套 Agent Skill 位于 `skills/well-laid-plans/SKILL.md`，可直接接入各类支持 Skills 的 Agent。
+配套 Agent Skill 位于 [skills/well-laid-plans/SKILL.md](skills/well-laid-plans/SKILL.md)，可直接接入各类支持 Skills 的 Agent。
+
+---
+
+## 给 AI 的提示词（Prompt for AI）
+
+可直接将以下提示词发送给你的 Coding / Ops Agent，让其按仓库规范完成部署或接入。
+
+**1. 让 AI 帮你部署服务端：**
+
+```text
+请先阅读仓库中的 docs/ai-guide.md（Mode A），按其中的安全规范和校验清单，帮我在当前环境部署 Well-Laid Plans（计划妥当）服务端（优先使用 Docker Compose + GHCR 预构建镜像，若无 Docker 则改为 Cloudflare Workers + D1）。部署完成后验证 /api/health 与 /api/auth/status，并将访问地址与初始化指引汇报给我。
+```
+
+**2. 让 AI 安装 `wlp` / 接入 MCP 并管理你的任务看板：**
+
+```text
+请先阅读 docs/ai-guide.md（Mode B）与 skills/well-laid-plans/SKILL.md，按规范在本机安装 wlp CLI（或为我生成 Streamable HTTP MCP 配置），连接到我的计划妥当实例（地址：<你的实例 URL>，API Key：<你的 wlp_ 密钥>），验证连通性后执行一次 wlp digest 汇总当前看板状态。
+```
 
 ---
 
