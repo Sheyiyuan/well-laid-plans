@@ -1,5 +1,6 @@
 import * as React from "react";
 import { AlertCircle, Check, X } from "lucide-react";
+import { useI18n } from "@/lib/i18n";
 
 export type ToastVariant = "error" | "success";
 
@@ -21,6 +22,7 @@ const MAX_VISIBLE_TOASTS = 3;
 const ToastContext = React.createContext<ToastApi | null>(null);
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
+  const { t } = useI18n();
   const [items, setItems] = React.useState<ToastItem[]>([]);
   const nextIdRef = React.useRef(1);
   const timersRef = React.useRef<Map<number, number>>(new Map());
@@ -110,7 +112,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               <button
                 type="button"
                 onClick={() => dismiss(item.id)}
-                aria-label="关闭提示"
+                aria-label={t("common.dismissNotification")}
                 className="ml-1 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-fg-subtle transition-colors hover:text-fg cursor-pointer"
               >
                 <X className="h-3 w-3" />

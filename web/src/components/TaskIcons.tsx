@@ -7,6 +7,7 @@ import {
   TASK_TYPE_META,
   URGENCY_META,
 } from "@/lib/constants";
+import { getBucketLabel, getUrgencyLabel, useLocale } from "@/lib/i18n";
 import type { Bucket, Priority, Quadrant, TaskType, Urgency } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -127,6 +128,7 @@ export function BucketPill({
   bucket: Bucket;
   className?: string;
 }) {
+  const [locale] = useLocale();
   const meta = BUCKET_META[bucket];
   return (
     <span
@@ -137,7 +139,7 @@ export function BucketPill({
       )}
     >
       <StatusGlyph bucket={bucket} size={9} />
-      {meta.label}
+      {getBucketLabel(bucket, locale)}
     </span>
   );
 }
@@ -171,6 +173,7 @@ export function UrgencyPill({
   className?: string;
   compact?: boolean;
 }) {
+  const [locale] = useLocale();
   const meta = URGENCY_META[urgency];
   return (
     <span
@@ -181,7 +184,7 @@ export function UrgencyPill({
       )}
     >
       <span className={cn("h-1 w-1 rounded-full shrink-0", meta.dot)} />
-      {meta.label}
+      {getUrgencyLabel(urgency, locale)}
     </span>
   );
 }

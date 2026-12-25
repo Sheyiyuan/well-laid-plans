@@ -1,6 +1,7 @@
 import * as React from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 function Sheet(props: React.ComponentProps<typeof DialogPrimitive.Root>) {
@@ -44,18 +45,23 @@ function SheetOverlay({
 function SheetContent({
   className,
   children,
+  side = "right",
   hideClose = false,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
+  side?: "right" | "left";
   hideClose?: boolean;
 }) {
+  const { t } = useI18n();
   return (
     <SheetPortal>
       <SheetOverlay />
       <DialogPrimitive.Content
         data-slot="sheet-content"
         className={cn(
-          "slate-sheet-right fixed inset-y-0 right-0 z-50 flex h-full w-full max-w-[600px] flex-col border-l border-line-strong bg-surface-elevated text-fg shadow-[var(--wlp-shadow-sheet)] focus:outline-none",
+          side === "left"
+            ? "slate-sheet-left fixed inset-y-0 left-0 z-50 flex h-full w-56 flex-col border-r border-line-strong bg-surface-secondary text-fg shadow-[var(--wlp-shadow-drawer)] focus:outline-none"
+            : "slate-sheet-right fixed inset-y-0 right-0 z-50 flex h-full w-full max-w-[600px] flex-col border-l border-line-strong bg-surface-elevated text-fg shadow-[var(--wlp-shadow-sheet)] focus:outline-none",
           className
         )}
         {...props}
@@ -64,7 +70,7 @@ function SheetContent({
         {!hideClose && (
           <DialogPrimitive.Close className="absolute right-4 top-4 inline-flex h-7 w-7 items-center justify-center rounded-lg text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg focus:outline-none cursor-pointer">
             <X className="h-4 w-4" />
-            <span className="sr-only">Close</span>
+            <span className="sr-only">{t("common.close")}</span>
           </DialogPrimitive.Close>
         )}
       </DialogPrimitive.Content>

@@ -1,25 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Lock } from "lucide-react";
 import { StatusDock } from "@/components/StatusDock";
+import { StatusGlyph } from "@/components/TaskIcons";
 import {
-  BucketPill,
-  PriorityPill,
-  StatusGlyph,
-  TaskTypeIcon,
-  UrgencyPill,
-} from "@/components/TaskIcons";
-import {
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog";
-import {
-  BUCKET_META,
   getTaskQuadrant,
   PRIORITY_META,
-  URGENCY_META,
+  TASK_TYPES,
 } from "@/lib/constants";
+import {
+  getBucketLabel,
+  getQuadrantLabel,
+  getTaskTypeLabel,
+  getUrgencyLabel,
+  useI18n,
+} from "@/lib/i18n";
 import type {
   Bucket,
   Priority,
@@ -30,50 +23,31 @@ import type {
   Urgency,
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import {
+  clamp,
+  computeMatrixLayout,
+  pctToQuadrant,
+  PRIORITY_RANK,
+  QUADRANT_CONFIG,
+  URGENCY_RANK,
+  xPctToUrgency,
+  yPctToPriority,
+  type PlottedPoint,
+} from "./layout";
+import { MatrixHoverCard } from "./MatrixHoverCard";
+import {
+  QuadrantListDialog,
+  type MatrixListScope,
+} from "./QuadrantListDialog";
 
 interface MatrixViewProps {
   tasks: Task[];
   projectsById: Record<string, Project>;
   activeBucketFilter?: Bucket;
+  activeTaskCode?: string | null;
   onSelectTask: (task: Task) => void;
   onPatchTask: (code: string, patch: UpdateTaskInput) => void;
 }
-
-interface QuadrantMeta {
-  quadrant: Quadrant;
-  roman: string;
-  label: string;
-  primary?: boolean;
-  bounds: { minX: number; maxX: number; minY: number; maxY: number };
-}
-
-const QUADRANT_CONFIG: Record<Quadrant, QuadrantMeta> = {
-  Q2: {
-    quadrant: "Q2",
-    roman: "II",
-    label: "重要 · 不紧急",
-    bounds: { minX: 6, maxX: 44, minY: 10, maxY: 44 },
-  },
-  Q1: {
-    quadrant: "Q1",
-    roman: "I",
-    label: "重要 · 紧急",
-    primary: true,
-    bounds: { minX: 56, maxX: 94, minY: 10, maxY: 44 },
-  },
-  Q4: {
-    quadrant: "Q4",
-    roman: "III",
-    label: "不重要 · 不紧急",
-    bounds: { minX: 6, maxX: 44, minY: 56, maxY: 90 },
-  },
-  Q3: {
-    quadrant: "Q3",
-    roman: "IV",
-    label: "不重要 · 紧急",
-    bounds: { minX: 56, maxX: 94, minY: 56, maxY: 90 },
-  },
-};
 
 const TYPE_GLYPH_COLOR: Record<Task["type"], string> = {
   feature: "text-type-feature",
@@ -81,75 +55,6 @@ const TYPE_GLYPH_COLOR: Record<Task["type"], string> = {
   debt: "text-type-debt",
   decision: "text-type-decision",
 };
-
-const TYPE_LEGEND: Array<{ type: Task["type"]; label: string }> = [
-  { type: "feature", label: "需求" },
-  { type: "bug", label: "缺陷" },
-  { type: "debt", label: "工程债" },
-  { type: "decision", label: "决策" },
-];
-
-const URGENCY_X: Record<Urgency, number> = {
-  none: 14,
-  normal: 37,
-  soon: 63,
-  urgent: 86,
-};
-
-const PRIORITY_Y: Record<Priority, number> = {
-  P0: 14,
-  P1: 37,
-  P2: 63,
-  P3: 86,
-};
-
-const PRIORITY_RANK: Record<Priority, number> = {
-  P0: 0,
-  P1: 1,
-  P2: 2,
-  P3: 3,
-};
-
-const URGENCY_RANK: Record<Urgency, number> = {
-  urgent: 0,
-  soon: 1,
-  normal: 2,
-  none: 3,
-};
-
-function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
-}
-
-function xPctToUrgency(xPct: number): Urgency {
-  if (xPct < 25) return "none";
-  if (xPct < 50) return "normal";
-  if (xPct < 75) return "soon";
-  return "urgent";
-}
-
-function yPctToPriority(yPct: number): Priority {
-  if (yPct < 25) return "P0";
-  if (yPct < 50) return "P1";
-  if (yPct < 75) return "P2";
-  return "P3";
-}
-
-function pctToQuadrant(xPct: number, yPct: number): Quadrant {
-  const right = xPct >= 50;
-  const top = yPct < 50;
-  if (top && right) return "Q1";
-  if (top && !right) return "Q2";
-  if (!top && right) return "Q3";
-  return "Q4";
-}
-
-interface PlottedPoint {
-  task: Task;
-  x: number;
-  y: number;
-  quadrant: Quadrant;
-}
 
 interface DragState {
   code: string;
@@ -163,9 +68,11 @@ export function MatrixView({
   tasks,
   projectsById,
   activeBucketFilter,
+  activeTaskCode,
   onSelectTask,
   onPatchTask,
 }: MatrixViewProps) {
+  const { locale, t } = useI18n();
   const canvasRef = useRef<HTMLDivElement | null>(null);
   const dockCellRefs = useRef<Partial<Record<Bucket, HTMLButtonElement | null>>>(
     {}
@@ -181,8 +88,28 @@ export function MatrixView({
   >(() => new Set());
   const [hoveredCode, setHoveredCode] = useState<string | null>(null);
   const [selectedCode, setSelectedCode] = useState<string | null>(null);
-  const [listQuadrant, setListQuadrant] = useState<Quadrant | null>(null);
+  const [listSelection, setListSelection] = useState<
+    | { kind: "quadrant"; quadrant: Quadrant }
+    | {
+        kind: "cell";
+        key: string;
+        priority: Priority;
+        urgency: Urgency;
+        quadrant: Quadrant;
+      }
+    | null
+  >(null);
   const [dragState, setDragState] = useState<DragState | null>(null);
+
+  // Clear selectedCode when TaskDetailSheet closes so hover cards do not linger
+  const prevActiveTaskRef = useRef<string | null | undefined>(activeTaskCode);
+  useEffect(() => {
+    if (prevActiveTaskRef.current && !activeTaskCode) {
+      setSelectedCode(null);
+      setHoveredCode(null);
+    }
+    prevActiveTaskRef.current = activeTaskCode;
+  }, [activeTaskCode]);
 
   useEffect(() => {
     return () => {
@@ -208,15 +135,15 @@ export function MatrixView({
       needs_decision: 0,
       done: 0,
     };
-    for (const t of tasks) {
-      map[t.bucket] += 1;
+    for (const item of tasks) {
+      map[item.bucket] += 1;
     }
     return map;
   }, [tasks]);
 
   const visibleTasks = useMemo(
     () =>
-      effectiveShowDone ? tasks : tasks.filter((t) => t.bucket !== "done"),
+      effectiveShowDone ? tasks : tasks.filter((item) => item.bucket !== "done"),
     [tasks, effectiveShowDone]
   );
 
@@ -236,44 +163,10 @@ export function MatrixView({
     return map;
   }, [visibleTasks]);
 
-  // Deterministic anti-overlap scatter layout (golden-angle spiral within quadrant bounds)
-  const points = useMemo<PlottedPoint[]>(() => {
-    const cellGroups = new Map<string, Task[]>();
-    for (const task of visibleTasks) {
-      const key = `${task.urgency}__${task.priority}`;
-      const list = cellGroups.get(key);
-      if (list) list.push(task);
-      else cellGroups.set(key, [task]);
-    }
-
-    const result: PlottedPoint[] = [];
-    for (const group of cellGroups.values()) {
-      group.sort((a, b) => a.code.localeCompare(b.code));
-      group.forEach((task, idx) => {
-        const quadrant = getTaskQuadrant(task);
-        const bounds = QUADRANT_CONFIG[quadrant].bounds;
-        const baseX = URGENCY_X[task.urgency];
-        const baseY = PRIORITY_Y[task.priority];
-
-        let dx = 0;
-        let dy = 0;
-        if (idx > 0) {
-          const angle = idx * 2.399963229728653;
-          const radius = Math.min(2.8 + Math.sqrt(idx) * 2.4, 9.5);
-          dx = Math.cos(angle) * radius * 0.85;
-          dy = Math.sin(angle) * radius * 1.15;
-        }
-
-        result.push({
-          task,
-          quadrant,
-          x: clamp(baseX + dx, bounds.minX, bounds.maxX),
-          y: clamp(baseY + dy, bounds.minY, bounds.maxY),
-        });
-      });
-    }
-    return result;
-  }, [visibleTasks]);
+  const { points, overflows } = useMemo(
+    () => computeMatrixLayout(visibleTasks),
+    [visibleTasks]
+  );
 
   const pointsByCode = useMemo(() => {
     const map = new Map<string, PlottedPoint>();
@@ -451,24 +344,45 @@ export function MatrixView({
       ? xPctToUrgency(dragState.xPct)
       : null;
 
-  const activeListMeta = listQuadrant ? QUADRANT_CONFIG[listQuadrant] : null;
-  const activeListTasks = listQuadrant ? grouped[listQuadrant] : [];
+  const listScope = useMemo<MatrixListScope | null>(() => {
+    if (!listSelection) return null;
+    if (listSelection.kind === "quadrant") {
+      const q = listSelection.quadrant;
+      return {
+        badge: QUADRANT_CONFIG[q].roman,
+        title: getQuadrantLabel(q, locale),
+        tasks: grouped[q],
+      };
+    }
+    const cellTasks = visibleTasks
+      .filter(
+        (item) =>
+          item.priority === listSelection.priority &&
+          item.urgency === listSelection.urgency
+      )
+      .sort((a, b) => a.code.localeCompare(b.code));
+    return {
+      badge: QUADRANT_CONFIG[listSelection.quadrant].roman,
+      title: t("matrix.cellListTitle", {
+        priority: PRIORITY_META[listSelection.priority].label,
+        urgency: getUrgencyLabel(listSelection.urgency, locale),
+      }),
+      tasks: cellTasks,
+    };
+  }, [listSelection, grouped, visibleTasks, locale, t]);
 
   return (
     <div className="flex flex-1 min-h-0 flex-col bg-surface">
       {/* Type color legend (click to highlight) */}
       <div className="flex shrink-0 items-center justify-end gap-0.5 px-3 pt-2 sm:px-6">
-        {TYPE_LEGEND.map(({ type, label }) => {
+        {TASK_TYPES.map((type) => {
           const active = highlightedTypes.has(type);
-          const count = points.filter(
-            (p) =>
-              p.task.type === type &&
-              (activeBucketFilter === "done" || p.task.bucket !== "done")
-          ).length;
+          const count = visibleTasks.filter((item) => item.type === type).length;
           return (
             <button
               key={type}
               type="button"
+              aria-pressed={active}
               onClick={() =>
                 setHighlightedTypes((prev) => {
                   const next = new Set(prev);
@@ -490,7 +404,7 @@ export function MatrixView({
                   TYPE_GLYPH_COLOR[type]
                 )}
               />
-              <span>{label}</span>
+              <span>{getTaskTypeLabel(type, locale)}</span>
               <span className="font-mono text-[10.5px] text-fg-muted tabular-nums">
                 {count}
               </span>
@@ -519,7 +433,7 @@ export function MatrixView({
                 key={q}
                 onContextMenu={(e) => {
                   e.preventDefault();
-                  setListQuadrant(q);
+                  setListSelection({ kind: "quadrant", quadrant: q });
                 }}
                 className={cn(
                   "absolute h-1/2 w-1/2 transition-colors duration-150",
@@ -533,7 +447,7 @@ export function MatrixView({
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    setListQuadrant(q);
+                    setListSelection({ kind: "quadrant", quadrant: q });
                   }}
                   className={cn(
                     "absolute z-10 inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] font-medium transition-colors hover:bg-surface-hover cursor-pointer",
@@ -550,7 +464,7 @@ export function MatrixView({
                     {meta.roman}
                   </span>
                   <span className="hidden sm:inline text-fg-muted">
-                    {meta.label}
+                    {getQuadrantLabel(q, locale)}
                   </span>
                   <span className="font-mono text-fg-muted tabular-nums">
                     {count}
@@ -577,7 +491,7 @@ export function MatrixView({
             <polygon points="5,0 9.5,8.5 5,6.8 0.5,8.5" fill="currentColor" />
           </svg>
           <span className="pointer-events-none absolute top-0 left-[calc(50%+10px)] text-[11px] font-medium leading-none text-fg-muted select-none">
-            重要度
+            {t("matrix.axisImportance")}
           </span>
 
           {/* X-axis (Urgency) */}
@@ -590,7 +504,7 @@ export function MatrixView({
             <polygon points="10,5 1.5,0.5 3.2,5 1.5,9.5" fill="currentColor" />
           </svg>
           <span className="pointer-events-none absolute right-1 bottom-[calc(50%+9px)] text-[11px] font-medium leading-none text-fg-muted select-none">
-            紧急度
+            {t("matrix.axisUrgency")}
           </span>
 
           {/* Scatter Points (Shape = Status, Color = Type) */}
@@ -643,9 +557,9 @@ export function MatrixView({
                 {showDragPill && (
                   <div className="pointer-events-none absolute bottom-full left-1/2 mb-1.5 -translate-x-1/2 whitespace-nowrap rounded border border-line bg-tooltip px-1.5 py-0.5 font-mono text-[10px] font-medium text-tooltip-foreground shadow-[var(--wlp-shadow-xs)]">
                     {dragState.overDockBucket
-                      ? `${task.code} → ${BUCKET_META[dragState.overDockBucket].label}`
+                      ? `${task.code} → ${getBucketLabel(dragState.overDockBucket, locale)}`
                       : dragTargetPriority && dragTargetUrgency
-                        ? `${task.code} · ${PRIORITY_META[dragTargetPriority].label} ${URGENCY_META[dragTargetUrgency].label}`
+                        ? `${task.code} · ${PRIORITY_META[dragTargetPriority].label} ${getUrgencyLabel(dragTargetUrgency, locale)}`
                         : task.code}
                   </div>
                 )}
@@ -678,7 +592,10 @@ export function MatrixView({
                   onContextMenu={(e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    setListQuadrant(point.quadrant);
+                    setListSelection({
+                      kind: "quadrant",
+                      quadrant: point.quadrant,
+                    });
                   }}
                   className={cn(
                     "relative flex h-6 w-6 touch-none items-center justify-center rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted cursor-grab active:cursor-grabbing transition-opacity duration-200",
@@ -698,7 +615,8 @@ export function MatrixView({
                     }
                     className={cn(
                       "transition-transform duration-200",
-                      (displayBucket === "ready" || displayBucket === "watch") &&
+                      (displayBucket === "ready" ||
+                        displayBucket === "watch") &&
                         "bg-surface",
                       isActive && "scale-135"
                     )}
@@ -708,49 +626,50 @@ export function MatrixView({
             );
           })}
 
-          {/* Floating Hover / Selected Detail Card (pointer-events-none, smart edge flip) */}
-          {floatPoint && (
-            <div
-              style={{
-                ...(floatPoint.x > 50
-                  ? { right: `calc(${100 - floatPoint.x}% + 14px)` }
-                  : { left: `calc(${floatPoint.x}% + 14px)` }),
-                ...(floatPoint.y > 55
-                  ? { bottom: `calc(${100 - floatPoint.y}% - 12px)` }
-                  : { top: `calc(${floatPoint.y}% - 12px)` }),
-              }}
-              className="pointer-events-none absolute z-50 w-[236px] sm:w-[272px] rounded-lg border border-line-strong bg-surface-elevated/95 backdrop-blur-sm px-3.5 py-2.5 shadow-[var(--wlp-shadow-sm)]"
-            >
-              <div className="flex items-center gap-1.5 text-[11.5px]">
-                <span className="font-mono text-fg-muted shrink-0">
-                  {floatPoint.task.code}
-                </span>
-                <TaskTypeIcon
-                  type={floatPoint.task.type}
-                  className="h-3 w-3 shrink-0"
-                />
-                {floatPoint.task.isBlocked && (
-                  <Lock className="h-3 w-3 shrink-0 text-danger" />
-                )}
-              </div>
+          {/* Cell Overflow +N Pills (when >12 tasks share one (priority, urgency) cell) */}
+          {overflows.map((cluster) => {
+            const hasMatchingTask =
+              (highlightedBuckets.size === 0 ||
+                cluster.tasks.some((item) =>
+                  highlightedBuckets.has(item.bucket)
+                )) &&
+              (highlightedTypes.size === 0 ||
+                cluster.tasks.some((item) => highlightedTypes.has(item.type)));
 
-              <div className="mt-1 line-clamp-2 text-[13px] font-medium leading-snug text-fg">
-                {floatPoint.task.title}
+            return (
+              <div
+                key={`overflow-${cluster.key}`}
+                style={{ left: `${cluster.x}%`, top: `${cluster.y}%` }}
+                className="absolute z-15 -translate-x-1/2 -translate-y-1/2"
+              >
+                <button
+                  type="button"
+                  aria-label={t("matrix.moreTasksAria", {
+                    count: cluster.overflowCount,
+                  })}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setListSelection({
+                      kind: "cell",
+                      key: cluster.key,
+                      priority: cluster.priority,
+                      urgency: cluster.urgency,
+                      quadrant: cluster.quadrant,
+                    });
+                  }}
+                  className={cn(
+                    "inline-flex h-5 min-w-6 items-center justify-center rounded-full border border-line-strong bg-surface-elevated px-1.5 font-mono text-[10px] font-medium text-fg-secondary shadow-[var(--wlp-shadow-xs)] transition-colors hover:bg-surface-hover hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted cursor-pointer tabular-nums",
+                    !hasMatchingTask && "opacity-25"
+                  )}
+                >
+                  +{cluster.overflowCount}
+                </button>
               </div>
+            );
+          })}
 
-              <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11.5px]">
-                <BucketPill bucket={floatPoint.task.bucket} />
-                <PriorityPill priority={floatPoint.task.priority} />
-                <UrgencyPill urgency={floatPoint.task.urgency} />
-              </div>
-
-              {floatPoint.task.nextAction && (
-                <div className="mt-1.5 truncate border-t border-line pt-1.5 text-[11.5px] text-fg-muted">
-                  {floatPoint.task.nextAction}
-                </div>
-              )}
-            </div>
-          )}
+          {/* Floating Hover / Selected Detail Card (viewport-clamped) */}
+          {floatPoint && <MatrixHoverCard point={floatPoint} />}
         </div>
       </div>
 
@@ -768,87 +687,13 @@ export function MatrixView({
         registerCellRef={registerDockCellRef}
       />
 
-      {/* Quadrant Detail List Dialog (right-click quadrant or click corner badge) */}
-      <Dialog
-        open={Boolean(listQuadrant)}
-        onOpenChange={(open) => !open && setListQuadrant(null)}
-      >
-        <DialogContent className="max-w-[560px] p-0 overflow-hidden">
-          {activeListMeta && (
-            <>
-              <DialogHeader className="border-b border-line px-5 py-3.5 pr-12">
-                <DialogTitle className="flex items-center gap-2 text-[14px] font-semibold">
-                  <span className="font-mono text-fg-muted">
-                    {activeListMeta.roman}
-                  </span>
-                  <span>{activeListMeta.label}</span>
-                  <span className="font-mono text-[12px] font-normal text-fg-muted tabular-nums">
-                    {activeListTasks.length}
-                  </span>
-                </DialogTitle>
-              </DialogHeader>
-
-              <div className="max-h-[60vh] overflow-y-auto divide-y divide-line">
-                {activeListTasks.length === 0 ? (
-                  <div className="py-12 text-center text-xs text-fg-subtle">
-                    —
-                  </div>
-                ) : (
-                  activeListTasks.map((task) => {
-                    const project = projectsById[task.projectId];
-                    const isDone = task.bucket === "done";
-                    return (
-                      <button
-                        key={task.code}
-                        type="button"
-                        onClick={() => {
-                          setListQuadrant(null);
-                          onSelectTask(task);
-                        }}
-                        className={cn(
-                          "flex w-full items-center justify-between gap-3 px-5 py-2.5 text-left transition-colors hover:bg-surface-hover cursor-pointer",
-                          isDone && "opacity-55"
-                        )}
-                      >
-                        <div className="flex min-w-0 items-center gap-2">
-                          {project && (
-                            <span
-                              className="h-1.5 w-1.5 rounded-full shrink-0 opacity-70"
-                              style={{
-                                backgroundColor: project.color || "#52525B",
-                              }}
-                            />
-                          )}
-                          <span className="font-mono text-[11.5px] text-fg-muted shrink-0">
-                            {task.code}
-                          </span>
-                          {task.isBlocked && (
-                            <Lock className="h-3 w-3 shrink-0 text-danger" />
-                          )}
-                          <span
-                            className={cn(
-                              "truncate text-[13px] font-medium text-fg",
-                              isDone && "line-through text-fg-muted"
-                            )}
-                          >
-                            {task.title}
-                          </span>
-                        </div>
-
-                        <div className="flex items-center gap-2.5 shrink-0">
-                          <BucketPill bucket={task.bucket} />
-                          <PriorityPill priority={task.priority} />
-                          <UrgencyPill urgency={task.urgency} />
-                        </div>
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </>
-          )}
-        </DialogContent>
-      </Dialog>
+      {/* Quadrant / Cell Detail List Dialog */}
+      <QuadrantListDialog
+        scope={listScope}
+        projectsById={projectsById}
+        onClose={() => setListSelection(null)}
+        onSelectTask={onSelectTask}
+      />
     </div>
   );
 }

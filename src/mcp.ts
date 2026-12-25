@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { toTaskSummary } from "./core/logic.js";
 import { SlateError, type SlateService } from "./core/service.js";
 import {
   BUCKETS,
@@ -17,6 +18,7 @@ import {
   type Bucket,
   type Priority,
   type Quadrant,
+  type Task,
   type TaskFilter,
   type TaskType,
   type Urgency,
@@ -130,6 +132,7 @@ const UpsertTaskArgs = z
       .optional()
       .transform((v) => (v === null ? "" : v)),
     sortOrder: z.number().int().optional(),
+    expectedUpdatedAt: z.string().trim().min(1).optional(),
   })
   .superRefine((data, ctx) => {
     if (!data.code && !data.title) {
@@ -146,6 +149,7 @@ const MoveTaskArgs = z.object({
   bucket: BucketSchema,
   nextAction: z.string().optional(),
   note: z.string().optional(),
+  expectedUpdatedAt: z.string().trim().min(1).optional(),
 });
 
 const AppendNoteArgs = z.object({
@@ -412,6 +416,11 @@ const MCP_TOOLS: McpToolDefinition[] = [
         nextAction: { type: ["string", "null"] },
         detailMd: { type: ["string", "null"] },
         sortOrder: { type: "integer" },
+        expectedUpdatedAt: {
+          type: "string",
+          description:
+            "Optional optimistic concurrency guard (task.updatedAt from get_task/query_tasks). When updating by code, fails with CONFLICT_STALE_TASK if modified concurrently.",
+        },
       },
       additionalProperties: false,
     },
@@ -433,6 +442,11 @@ const MCP_TOOLS: McpToolDefinition[] = [
         bucket: { type: "string", enum: [...BUCKETS], description: BUCKET_DOC },
         nextAction: { type: "string" },
         note: { type: "string" },
+        expectedUpdatedAt: {
+          type: "string",
+          description:
+            "Optional optimistic concurrency guard (task.updatedAt from get_task/query_tasks). Fails with CONFLICT_STALE_TASK if modified concurrently.",
+        },
       },
       required: ["code", "bucket"],
       additionalProperties: false,
@@ -610,6 +624,7 @@ async function callTool(
             nextAction: args.nextAction,
             detailMd: args.detailMd,
             sortOrder: args.sortOrder,
+            expectedUpdatedAt: args.expectedUpdatedAt,
           });
           return toolResult({ task, created: false });
         }
@@ -637,13 +652,14 @@ async function callTool(
           args.bucket,
           args.nextAction,
           args.note,
+          args.expectedUpdatedAt,
         );
         return toolResult(moved);
       }
       case "append_note": {
         const args = AppendNoteArgs.parse(argsObj);
         const note = await service.addNote(args.code, args.content);
-        return toolResult({ note });
+        return toolResult({ note, taskUpdatedAt: note.createdAt });
       }
       case "archive_task": {
         const args = ArchiveTaskArgs.parse(argsObj);
@@ -661,7 +677,24 @@ async function callTool(
       );
     }
     if (err instanceof SlateError) {
-      return toolResult({ error: err.message }, true);
+      if (err.status === 409 && err.code === "CONFLICT_STALE_TASK") {
+        const currentTask = err.details?.currentTask as Task | undefined;
+        return toolResult(
+          {
+            error: err.message,
+            code: err.code,
+            ...(currentTask ? { currentTask: toTaskSummary(currentTask) } : {}),
+          },
+          true,
+        );
+      }
+      return toolResult(
+        {
+          error: err.message,
+          ...(err.code ? { code: err.code } : {}),
+        },
+        true,
+      );
     }
     console.error("[well-laid-plans] mcp tool error:", err);
     return toolResult({ error: "Internal Server Error" }, true);

@@ -24,6 +24,7 @@ import {
   hydrateNote,
   hydrateProject,
   hydrateTask,
+  hydrateTaskSummary,
   hydrateView,
   safeJsonParse,
   slugifyProjectId,
@@ -59,17 +60,58 @@ const INITIALIZED_SETTING_KEY = "initialized";
 const AUTO_ARCHIVE_THROTTLE_MS = 60_000;
 let lastAutoArchiveAt = 0;
 
+const TASK_SUMMARY_COLUMNS = {
+  id: tasks.id,
+  code: tasks.code,
+  projectId: tasks.projectId,
+  title: tasks.title,
+  bucket: tasks.bucket,
+  type: tasks.type,
+  priority: tasks.priority,
+  urgency: tasks.urgency,
+  sortOrder: tasks.sortOrder,
+  epic: tasks.epic,
+  tagsJson: tasks.tagsJson,
+  dependsOnJson: tasks.dependsOnJson,
+  externalRefsJson: tasks.externalRefsJson,
+  nextAction: tasks.nextAction,
+  createdAt: tasks.createdAt,
+  updatedAt: tasks.updatedAt,
+  completedAt: tasks.completedAt,
+  archivedAt: tasks.archivedAt,
+} as const;
+
+function nextMonotonicIso(previousIso?: string | null): string {
+  const nowIso = new Date().toISOString();
+  if (!previousIso || nowIso > previousIso) {
+    return nowIso;
+  }
+  const prevMs = Date.parse(previousIso);
+  if (Number.isFinite(prevMs)) {
+    return new Date(prevMs + 1).toISOString();
+  }
+  return nowIso;
+}
+
 export function resetAutoArchiveThrottle(): void {
   lastAutoArchiveAt = 0;
 }
 
 export class SlateError extends Error {
   readonly status: number;
+  readonly code?: string;
+  readonly details?: Record<string, unknown>;
 
-  constructor(message: string, status: number) {
+  constructor(
+    message: string,
+    status: number,
+    opts?: { code?: string; details?: Record<string, unknown> },
+  ) {
     super(message);
     this.name = "SlateError";
     this.status = status;
+    this.code = opts?.code;
+    this.details = opts?.details;
   }
 }
 
@@ -84,7 +126,7 @@ export interface TaskListResult<T extends Task | TaskSummary = Task> {
 export class SlateService {
   constructor(
     private readonly db: SlateDb,
-    private readonly executor?: SqlExecutor,
+    private readonly executor: SqlExecutor,
   ) {}
 
   async getSettings(): Promise<AppSettings> {
@@ -141,19 +183,22 @@ export class SlateService {
   }
 
   async listProjects(): Promise<Project[]> {
-    const [projectRows, taskRows] = await Promise.all([
+    const [projectRows, countRows] = await Promise.all([
       this.db.select().from(projects).orderBy(asc(projects.createdAt)),
       this.db
-        .select({ projectId: tasks.projectId, archivedAt: tasks.archivedAt })
-        .from(tasks),
+        .select({
+          projectId: tasks.projectId,
+          totalCount: sql<number>`COUNT(*)`,
+          activeCount: sql<number>`SUM(CASE WHEN ${tasks.archivedAt} IS NULL THEN 1 ELSE 0 END)`,
+        })
+        .from(tasks)
+        .groupBy(tasks.projectId),
     ]);
     const totalCounts = new Map<string, number>();
     const activeCounts = new Map<string, number>();
-    for (const t of taskRows) {
-      totalCounts.set(t.projectId, (totalCounts.get(t.projectId) ?? 0) + 1);
-      if (t.archivedAt === null) {
-        activeCounts.set(t.projectId, (activeCounts.get(t.projectId) ?? 0) + 1);
-      }
+    for (const row of countRows) {
+      totalCounts.set(row.projectId, Number(row.totalCount ?? 0));
+      activeCounts.set(row.projectId, Number(row.activeCount ?? 0));
     }
     return projectRows.map((row) =>
       hydrateProject(
@@ -275,57 +320,32 @@ export class SlateService {
         );
         const noteId = crypto.randomUUID();
         const noteContent = `原依赖项目「${project.name}」(${project.id}) 已删除，已移除依赖：${removedDeps.join(", ")}`;
-        if (this.executor) {
-          statements.push({
-            sql: "UPDATE tasks SET depends_on_json = ?, updated_at = ? WHERE id = ?",
-            args: [JSON.stringify(nextDeps), now, row.id],
-          });
-          statements.push({
-            sql: "INSERT INTO task_notes (id, task_code, content, created_at) VALUES (?, ?, ?, ?)",
-            args: [noteId, row.code, noteContent, now],
-          });
-        } else {
-          await this.db
-            .update(tasks)
-            .set({
-              dependsOnJson: JSON.stringify(nextDeps),
-              updatedAt: now,
-            })
-            .where(eq(tasks.id, row.id));
-          await this.db.insert(taskNotes).values({
-            id: noteId,
-            taskCode: row.code,
-            content: noteContent,
-            createdAt: now,
-          });
-        }
-      }
-    }
-
-    if (this.executor) {
-      for (const item of projectTasks) {
         statements.push({
-          sql: "DELETE FROM task_notes WHERE task_code = ?",
-          args: [item.code],
+          sql: "UPDATE tasks SET depends_on_json = ?, updated_at = ? WHERE id = ?",
+          args: [JSON.stringify(nextDeps), now, row.id],
+        });
+        statements.push({
+          sql: "INSERT INTO task_notes (id, task_code, content, created_at) VALUES (?, ?, ?, ?)",
+          args: [noteId, row.code, noteContent, now],
         });
       }
-      statements.push({
-        sql: "DELETE FROM tasks WHERE project_id = ?",
-        args: [id],
-      });
-      statements.push({
-        sql: "DELETE FROM projects WHERE id = ?",
-        args: [id],
-      });
-      await this.executor.batch(statements);
-      return;
     }
 
     for (const item of projectTasks) {
-      await this.db.delete(taskNotes).where(eq(taskNotes.taskCode, item.code));
+      statements.push({
+        sql: "DELETE FROM task_notes WHERE task_code = ?",
+        args: [item.code],
+      });
     }
-    await this.db.delete(tasks).where(eq(tasks.projectId, id));
-    await this.db.delete(projects).where(eq(projects.id, id));
+    statements.push({
+      sql: "DELETE FROM tasks WHERE project_id = ?",
+      args: [id],
+    });
+    statements.push({
+      sql: "DELETE FROM projects WHERE id = ?",
+      args: [id],
+    });
+    await this.executor.batch(statements);
   }
 
   private async findTaskRowByCode(code: string): Promise<TaskRow | null> {
@@ -349,11 +369,11 @@ export class SlateService {
 
   private async findTaskIdentityByCode(
     code: string,
-  ): Promise<{ id: string; code: string } | null> {
+  ): Promise<{ id: string; code: string; updatedAt: string } | null> {
     const normalized = code.trim().toUpperCase();
     if (!normalized) return null;
     const exact = await this.db
-      .select({ id: tasks.id, code: tasks.code })
+      .select({ id: tasks.id, code: tasks.code, updatedAt: tasks.updatedAt })
       .from(tasks)
       .where(eq(tasks.code, normalized))
       .limit(1);
@@ -361,7 +381,7 @@ export class SlateService {
       return exact[0];
     }
     const fallback = await this.db
-      .select({ id: tasks.id, code: tasks.code })
+      .select({ id: tasks.id, code: tasks.code, updatedAt: tasks.updatedAt })
       .from(tasks)
       .where(sql`UPPER(${tasks.code}) = ${normalized}`)
       .limit(1);
@@ -394,6 +414,12 @@ export class SlateService {
     return rows.map((row) => hydrateTask(row, stateByCode));
   }
 
+  private async loadAllHydratedTaskSummaries(): Promise<TaskSummary[]> {
+    const rows = await this.db.select(TASK_SUMMARY_COLUMNS).from(tasks);
+    const stateByCode = buildTaskStateMap(rows);
+    return rows.map((row) => hydrateTaskSummary(row, stateByCode));
+  }
+
   async listTasks(
     filter: TaskFilter,
     opts?: { compact?: false; limit?: number; offset?: number },
@@ -407,7 +433,10 @@ export class SlateService {
     opts?: { compact?: boolean; limit?: number; offset?: number },
   ): Promise<TaskListResult<Task | TaskSummary>> {
     await this.runAutoArchive();
-    const allTasks = await this.loadAllHydratedTasks();
+    const needsDetailMd = !opts?.compact || Boolean(filter.q?.trim());
+    const allTasks = needsDetailMd
+      ? await this.loadAllHydratedTasks()
+      : await this.loadAllHydratedTaskSummaries();
 
     const projectScoped = filter.projectId?.length
       ? allTasks.filter((t) => filter.projectId!.includes(t.projectId))
@@ -429,7 +458,9 @@ export class SlateService {
           ? matched.slice(offset)
           : matched;
     const hasMore = offset + sliced.length < total;
-    const resultTasks = opts?.compact ? sliced.map(toTaskSummary) : sliced;
+    const resultTasks = opts?.compact
+      ? sliced.map((task) => ("detailMd" in task ? toTaskSummary(task) : task))
+      : sliced;
 
     return { tasks: resultTasks, total, hasMore, tags, epics };
   }
@@ -560,6 +591,19 @@ export class SlateService {
       throw new SlateError(`Task '${code}' not found`, 404);
     }
 
+    const expectedUpdatedAt = patch.expectedUpdatedAt;
+    if (expectedUpdatedAt !== undefined && existing.updatedAt !== expectedUpdatedAt) {
+      const existingDeps = dedupeStrings(
+        safeJsonParse<string[]>(existing.dependsOnJson, []),
+      );
+      const stateByCode = await this.loadDepStateMap(existingDeps);
+      const currentTask = hydrateTask(existing, stateByCode);
+      throw new SlateError("Task was modified by another client", 409, {
+        code: "CONFLICT_STALE_TASK",
+        details: { currentTask },
+      });
+    }
+
     if (patch.projectId !== undefined && patch.projectId !== existing.projectId) {
       const targetProject = await this.db
         .select({ id: projects.id })
@@ -571,7 +615,7 @@ export class SlateService {
       }
     }
 
-    const now = new Date().toISOString();
+    const now = nextMonotonicIso(existing.updatedAt);
     const nextBucket = patch.bucket ?? existing.bucket;
     let nextCompletedAt = existing.completedAt;
     if (patch.bucket !== undefined) {
@@ -620,7 +664,12 @@ export class SlateService {
       archivedAt: nextArchivedAt,
     };
 
-    await this.db
+    const whereClause =
+      expectedUpdatedAt !== undefined
+        ? and(eq(tasks.id, existing.id), eq(tasks.updatedAt, expectedUpdatedAt))
+        : eq(tasks.id, existing.id);
+
+    const updatedRows = await this.db
       .update(tasks)
       .set({
         projectId: updatedRow.projectId,
@@ -640,13 +689,31 @@ export class SlateService {
         completedAt: updatedRow.completedAt,
         archivedAt: updatedRow.archivedAt,
       })
-      .where(eq(tasks.id, existing.id));
+      .where(whereClause)
+      .returning();
 
+    if (updatedRows.length === 0) {
+      const latest = await this.findTaskRowByCode(existing.code);
+      if (!latest) {
+        throw new SlateError(`Task '${code}' not found`, 404);
+      }
+      const latestDeps = dedupeStrings(
+        safeJsonParse<string[]>(latest.dependsOnJson, []),
+      );
+      const stateByCode = await this.loadDepStateMap(latestDeps);
+      const currentTask = hydrateTask(latest, stateByCode);
+      throw new SlateError("Task was modified by another client", 409, {
+        code: "CONFLICT_STALE_TASK",
+        details: { currentTask },
+      });
+    }
+
+    const persistedRow = updatedRows[0];
     const finalDeps = dedupeStrings(
-      safeJsonParse<string[]>(updatedRow.dependsOnJson, []),
+      safeJsonParse<string[]>(persistedRow.dependsOnJson, []),
     );
     const stateByCode = await this.loadDepStateMap(finalDeps);
-    return hydrateTask(updatedRow, stateByCode);
+    return hydrateTask(persistedRow, stateByCode);
   }
 
   async archiveTask(code: string, archived = true): Promise<Task> {
@@ -658,18 +725,22 @@ export class SlateService {
     bucket: Bucket,
     nextAction?: string,
     noteContent?: string,
+    expectedUpdatedAt?: string,
   ): Promise<{ task: Task; note: TaskNote | null }> {
     const task = await this.updateTask(code, {
       bucket,
       ...(nextAction !== undefined ? { nextAction } : {}),
+      ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
     });
 
     let note: TaskNote | null = null;
+    let finalTask = task;
     if (noteContent && noteContent.trim()) {
       note = await this.addNote(task.code, noteContent.trim());
+      finalTask = { ...task, updatedAt: note.createdAt };
     }
 
-    return { task, note };
+    return { task: finalTask, note };
   }
 
   async deleteTask(code: string): Promise<void> {
@@ -713,33 +784,18 @@ export class SlateService {
       const nextDeps = deps.filter((dep) => dep.trim().toUpperCase() !== normalized);
       if (nextDeps.length !== deps.length) {
         const cleanedJson = JSON.stringify(dedupeStrings(nextDeps));
-        if (this.executor) {
-          statements.push({
-            sql: "UPDATE tasks SET depends_on_json = ?, updated_at = ? WHERE id = ?",
-            args: [cleanedJson, now, row.id],
-          });
-        } else {
-          await this.db
-            .update(tasks)
-            .set({
-              dependsOnJson: cleanedJson,
-              updatedAt: now,
-            })
-            .where(eq(tasks.id, row.id));
-        }
+        statements.push({
+          sql: "UPDATE tasks SET depends_on_json = ?, updated_at = ? WHERE id = ?",
+          args: [cleanedJson, now, row.id],
+        });
       }
     }
 
-    if (this.executor) {
-      statements.push({
-        sql: "DELETE FROM task_notes WHERE task_code = ?",
-        args: [target.code],
-      });
-      await this.executor.batch(statements);
-      return;
-    }
-
-    await this.db.delete(taskNotes).where(eq(taskNotes.taskCode, target.code));
+    statements.push({
+      sql: "DELETE FROM task_notes WHERE task_code = ?",
+      args: [target.code],
+    });
+    await this.executor.batch(statements);
   }
 
   async addNote(code: string, content: string): Promise<TaskNote> {
@@ -748,7 +804,7 @@ export class SlateService {
       throw new SlateError(`Task '${code}' not found`, 404);
     }
 
-    const now = new Date().toISOString();
+    const now = nextMonotonicIso(target.updatedAt);
     const row = {
       id: crypto.randomUUID(),
       taskCode: target.code,
@@ -787,7 +843,9 @@ export class SlateService {
 
   async getDigest(filter: TaskFilter): Promise<Digest> {
     await this.runAutoArchive();
-    const allTasks = await this.loadAllHydratedTasks();
+    const allTasks = filter.q?.trim()
+      ? await this.loadAllHydratedTasks()
+      : await this.loadAllHydratedTaskSummaries();
     const matched = filterTasks(allTasks, { ...filter, archived: "exclude" });
     return computeDigest(matched, new Date().toISOString());
   }
@@ -892,10 +950,6 @@ export class SlateService {
         `Cannot import more than ${MAX_IMPORT_VIEWS} views`,
         400,
       );
-    }
-
-    if (!this.executor) {
-      throw new SlateError("Transactional SQL executor is required for import", 500);
     }
 
     const mode = input.mode ?? "merge";

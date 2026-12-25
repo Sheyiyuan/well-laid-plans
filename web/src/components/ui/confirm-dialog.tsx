@@ -8,6 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useI18n } from "@/lib/i18n";
 
 export interface ConfirmOptions {
   title: string;
@@ -27,12 +28,15 @@ export function ConfirmDialog({
   open,
   title,
   detail,
-  confirmText = "删除",
-  cancelText = "取消",
+  confirmText,
+  cancelText,
   busy = false,
   onCancel,
   onConfirm,
 }: ConfirmDialogProps) {
+  const { t } = useI18n();
+  const resolvedConfirm = confirmText ?? t("common.delete");
+  const resolvedCancel = cancelText ?? t("common.cancel");
   return (
     <Dialog open={open} onOpenChange={(next) => !next && !busy && onCancel()}>
       <DialogContent hideClose className="max-w-[380px] gap-4 p-5">
@@ -57,7 +61,7 @@ export function ConfirmDialog({
             disabled={busy}
             onClick={onCancel}
           >
-            {cancelText}
+            {resolvedCancel}
           </Button>
           <Button
             type="button"
@@ -65,7 +69,7 @@ export function ConfirmDialog({
             disabled={busy}
             onClick={onConfirm}
           >
-            {confirmText}
+            {resolvedConfirm}
           </Button>
         </DialogFooter>
       </DialogContent>

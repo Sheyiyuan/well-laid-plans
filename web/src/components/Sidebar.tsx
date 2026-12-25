@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import {
   Archive,
-  Check,
   ChevronDown,
   ChevronRight,
+  Hash,
   Layers2,
   LogOut,
   Plus,
@@ -21,11 +21,18 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
+} from "@/components/ui/sheet";
+import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { BUCKET_META, BUCKETS } from "@/lib/constants";
+import { BUCKETS } from "@/lib/constants";
+import { getBucketLabel, useI18n } from "@/lib/i18n";
 import type {
   Bucket,
   Digest,
@@ -36,20 +43,26 @@ import type {
 } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-interface SidebarProps {
-  openDesktop: boolean;
-  openMobile: boolean;
-  onCloseMobile: () => void;
+export interface SidebarData {
   projects: Project[];
   projectCounts: Record<string, number>;
   totalTaskCount: number;
   digest: Digest | null;
-  filters: FilterState;
   availableEpics: EpicInfo[];
   availableTags: Array<{ name: string; count: number }>;
-  hasActiveFilters: boolean;
+  archivedCount: number;
+  username?: string;
+  authDisabled?: boolean;
+}
+
+export interface SidebarFilters {
+  state: FilterState;
+  hasActive: boolean;
   viewMode: ViewMode;
   groupByEpic: boolean;
+}
+
+export interface SidebarActions {
   onSelectProject: (projectId?: string) => void;
   onOpenCreateProject: () => void;
   onDeleteProject: (project: Project) => void;
@@ -58,59 +71,49 @@ interface SidebarProps {
   onToggleGroupByEpic: () => void;
   onToggleTag: (tag: string) => void;
   onClearFilters: () => void;
-  username?: string;
-  authDisabled?: boolean;
-  archivedCount: number;
   onOpenArchive: () => void;
   onOpenSettings: () => void;
   onLogout: () => void;
 }
 
-export function Sidebar({
-  openDesktop,
-  openMobile,
-  onCloseMobile,
-  projects,
-  projectCounts,
-  totalTaskCount,
-  digest,
-  filters,
-  availableEpics,
-  availableTags,
-  hasActiveFilters,
-  viewMode,
-  groupByEpic,
-  onSelectProject,
-  onOpenCreateProject,
-  onDeleteProject,
-  onToggleBucket,
-  onToggleEpic,
-  onToggleGroupByEpic,
-  onToggleTag,
-  onClearFilters,
-  username,
-  authDisabled,
-  archivedCount,
-  onOpenArchive,
-  onOpenSettings,
-  onLogout,
-}: SidebarProps) {
+export interface SidebarLayout {
+  openDesktop: boolean;
+  openMobile: boolean;
+  onCloseMobile: () => void;
+}
+
+interface SidebarProps {
+  data: SidebarData;
+  filters: SidebarFilters;
+  actions: SidebarActions;
+  layout: SidebarLayout;
+}
+
+export function Sidebar({ data, filters, actions, layout }: SidebarProps) {
   const confirm = useConfirm();
+  const { locale, t } = useI18n();
   const [manageOpenDesktop, setManageOpenDesktop] = useState(false);
   const [manageOpenMobile, setManageOpenMobile] = useState(false);
   const [epicsExpanded, setEpicsExpanded] = useState(true);
   const [tagsExpanded, setTagsExpanded] = useState(true);
 
   useEffect(() => {
-    if (!openMobile) return;
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") onCloseMobile();
+    if (!layout.openMobile || typeof window === "undefined") return;
+    const mq = window.matchMedia("(min-width: 1024px)");
+    if (mq.matches) {
+      layout.onCloseMobile();
+      return;
     }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openMobile, onCloseMobile]);
+    const handleChange = (e: MediaQueryListEvent) => {
+      if (e.matches) {
+        layout.onCloseMobile();
+      }
+    };
+    mq.addEventListener("change", handleChange);
+    return () => mq.removeEventListener("change", handleChange);
+  }, [layout.openMobile, layout.onCloseMobile]);
 
-  const counts = digest?.counts ?? {
+  const counts = data.digest?.counts ?? {
     in_progress: 0,
     ready: 0,
     watch: 0,
@@ -121,14 +124,19 @@ export function Sidebar({
   function renderContent(isMobile: boolean) {
     const manageOpen = isMobile ? manageOpenMobile : manageOpenDesktop;
     const setManageOpen = isMobile ? setManageOpenMobile : setManageOpenDesktop;
+
+    const closeIfMobile = () => {
+      if (isMobile) layout.onCloseMobile();
+    };
+
     return (
-      <div className="flex h-full w-56 lg:w-56 flex-col bg-surface-secondary select-none">
+      <div className="flex h-full w-56 flex-col bg-surface-secondary select-none">
         {/* Brand Header (h-12 aligned with TopBar) */}
         <div className="flex h-12 shrink-0 items-center justify-between border-b border-line px-3.5">
           <div className="flex items-center gap-2 min-w-0">
             <BrandLogo className="h-5 w-5 shrink-0" />
             <span className="truncate text-[14px] font-semibold tracking-tight text-fg">
-              计划妥当
+              {t("brand.name")}
             </span>
           </div>
 
@@ -137,16 +145,16 @@ export function Sidebar({
               <PopoverTrigger asChild>
                 <button
                   type="button"
-                  aria-label="管理项目"
+                  aria-label={t("sidebar.manageProjects")}
                   className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5" />
                 </button>
               </PopoverTrigger>
               <PopoverContent align="start" className="w-56 p-1.5">
-                {projects.length > 0 && (
+                {data.projects.length > 0 && (
                   <div className="mb-1 max-h-52 overflow-y-auto space-y-0.5 border-b border-line pb-1.5">
-                    {projects.map((project) => (
+                    {data.projects.map((project) => (
                       <div
                         key={project.id}
                         className="flex items-center justify-between gap-2 rounded-md px-2 py-1 text-[12.5px] hover:bg-surface-hover"
@@ -154,8 +162,9 @@ export function Sidebar({
                         <button
                           type="button"
                           onClick={() => {
-                            onSelectProject(project.id);
+                            actions.onSelectProject(project.id);
                             setManageOpen(false);
+                            closeIfMobile();
                           }}
                           className="flex min-w-0 flex-1 items-center gap-2 text-left font-medium text-fg-secondary hover:text-fg cursor-pointer"
                         >
@@ -173,20 +182,24 @@ export function Sidebar({
                             const count =
                               project.taskCount ??
                               project.activeTaskCount ??
-                              projectCounts[project.id] ??
+                              data.projectCounts[project.id] ??
                               0;
                             setManageOpen(false);
                             const ok = await confirm({
-                              title: `删除项目 ${project.name}`,
+                              title: t("sidebar.deleteProjectTitle", {
+                                name: project.name,
+                              }),
                               detail:
                                 count > 0
-                                  ? `将同时永久删除 ${count} 条需求`
+                                  ? t("sidebar.deleteProjectDetail", { count })
                                   : undefined,
-                              confirmText: "删除",
+                              confirmText: t("common.delete"),
                             });
-                            if (ok) onDeleteProject(project);
+                            if (ok) actions.onDeleteProject(project);
                           }}
-                          aria-label={`删除 ${project.name}`}
+                          aria-label={t("sidebar.deleteProjectAria", {
+                            name: project.name,
+                          })}
                           className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-fg-subtle transition-colors hover:bg-surface-hover hover:text-danger cursor-pointer"
                         >
                           <Trash2 className="h-3 w-3" />
@@ -200,12 +213,13 @@ export function Sidebar({
                   type="button"
                   onClick={() => {
                     setManageOpen(false);
-                    onOpenCreateProject();
+                    closeIfMobile();
+                    actions.onOpenCreateProject();
                   }}
                   className="flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-[12.5px] font-medium text-fg-secondary transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
                 >
                   <Plus className="h-3.5 w-3.5 text-fg-muted" />
-                  <span>新建项目</span>
+                  <span>{t("sidebar.newProject")}</span>
                 </button>
               </PopoverContent>
             </Popover>
@@ -213,8 +227,8 @@ export function Sidebar({
             {isMobile && (
               <button
                 type="button"
-                onClick={onCloseMobile}
-                aria-label="关闭侧栏"
+                onClick={layout.onCloseMobile}
+                aria-label={t("sidebar.closeSidebar")}
                 className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" />
@@ -228,34 +242,40 @@ export function Sidebar({
           {/* 1. Projects */}
           <div>
             <div className="px-2 pb-1 text-[11px] font-medium text-fg-muted">
-              项目
+              {t("sidebar.projects")}
             </div>
             <div className="space-y-0.5">
               <button
                 type="button"
-                onClick={() => onSelectProject(undefined)}
+                onClick={() => {
+                  actions.onSelectProject(undefined);
+                  closeIfMobile();
+                }}
                 className={cn(
                   "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
-                  !filters.projectId
+                  !filters.state.projectId
                     ? "bg-surface-hover text-fg"
                     : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
                 )}
               >
-                <span className="truncate">全部</span>
+                <span className="truncate">{t("sidebar.allProjects")}</span>
                 <span className="font-mono text-[11px] text-fg-muted tabular-nums">
-                  {totalTaskCount}
+                  {data.totalTaskCount}
                 </span>
               </button>
 
-              {projects.map((project) => {
-                const active = filters.projectId === project.id;
+              {data.projects.map((project) => {
+                const active = filters.state.projectId === project.id;
                 const count =
-                  project.activeTaskCount ?? projectCounts[project.id];
+                  project.activeTaskCount ?? data.projectCounts[project.id];
                 return (
                   <button
                     key={project.id}
                     type="button"
-                    onClick={() => onSelectProject(project.id)}
+                    onClick={() => {
+                      actions.onSelectProject(project.id);
+                      closeIfMobile();
+                    }}
                     className={cn(
                       "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
                       active
@@ -264,10 +284,12 @@ export function Sidebar({
                     )}
                   >
                     <span className="flex min-w-0 items-center gap-2">
-                      <span
-                        className="h-1.5 w-1.5 rounded-full shrink-0 opacity-80"
-                        style={{ backgroundColor: project.color || "#52525B" }}
-                      />
+                      <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                        <span
+                          className="h-1.5 w-1.5 rounded-full opacity-80"
+                          style={{ backgroundColor: project.color || "#52525B" }}
+                        />
+                      </span>
                       <span className="truncate">{project.name}</span>
                     </span>
                     {count !== undefined && (
@@ -285,28 +307,33 @@ export function Sidebar({
           <div>
             <div className="flex items-center justify-between px-2 pb-1">
               <span className="text-[11px] font-medium text-fg-muted">
-                状态
+                {t("sidebar.status")}
               </span>
-              {hasActiveFilters && availableTags.length === 0 && (
+              {filters.hasActive && data.availableTags.length === 0 && (
                 <button
                   type="button"
-                  onClick={onClearFilters}
+                  onClick={() => {
+                    actions.onClearFilters();
+                    closeIfMobile();
+                  }}
                   className="text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
                 >
-                  清除
+                  {t("common.clear")}
                 </button>
               )}
             </div>
             <div className="space-y-0.5">
               {BUCKETS.map((bucket) => {
-                const meta = BUCKET_META[bucket];
-                const active = filters.bucket === bucket;
+                const active = filters.state.bucket === bucket;
                 const count = counts[bucket] ?? 0;
                 return (
                   <button
                     key={bucket}
                     type="button"
-                    onClick={() => onToggleBucket(bucket)}
+                    onClick={() => {
+                      actions.onToggleBucket(bucket);
+                      closeIfMobile();
+                    }}
                     className={cn(
                       "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
                       active
@@ -315,8 +342,12 @@ export function Sidebar({
                     )}
                   >
                     <span className="flex min-w-0 items-center gap-2">
-                      <StatusGlyph bucket={bucket} size={9} />
-                      <span className="truncate">{meta.label}</span>
+                      <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                        <StatusGlyph bucket={bucket} size={9} />
+                      </span>
+                      <span className="truncate">
+                        {getBucketLabel(bucket, locale)}
+                      </span>
                     </span>
                     <span className="font-mono text-[11px] text-fg-muted tabular-nums shrink-0">
                       {count}
@@ -328,7 +359,7 @@ export function Sidebar({
           </div>
 
           {/* 3. Epics (collapsible) */}
-          {availableEpics.length > 0 && (
+          {data.availableEpics.length > 0 && (
             <div>
               <div className="flex items-center justify-between px-2 pb-1">
                 <button
@@ -341,19 +372,20 @@ export function Sidebar({
                   ) : (
                     <ChevronRight className="h-3 w-3" />
                   )}
-                  <span>系列</span>
+                  <span>{t("sidebar.epics")}</span>
                 </button>
 
-                {viewMode === "table" && (
+                {filters.viewMode === "table" && (
                   <Tooltip>
                     <TooltipTrigger asChild>
                       <button
                         type="button"
-                        onClick={onToggleGroupByEpic}
-                        aria-label="按系列分组"
+                        onClick={actions.onToggleGroupByEpic}
+                        aria-label={t("sidebar.groupByEpic")}
+                        aria-pressed={filters.groupByEpic}
                         className={cn(
                           "inline-flex h-5 w-5 items-center justify-center rounded transition-colors cursor-pointer",
-                          groupByEpic
+                          filters.groupByEpic
                             ? "bg-surface-hover text-fg"
                             : "text-fg-muted hover:bg-surface-hover hover:text-fg"
                         )}
@@ -361,20 +393,23 @@ export function Sidebar({
                         <Layers2 className="h-3 w-3" />
                       </button>
                     </TooltipTrigger>
-                    <TooltipContent>按系列分组</TooltipContent>
+                    <TooltipContent>{t("sidebar.groupByEpic")}</TooltipContent>
                   </Tooltip>
                 )}
               </div>
 
               {epicsExpanded && (
                 <div className="space-y-0.5">
-                  {availableEpics.map((epic) => {
-                    const active = filters.epic === epic.name;
+                  {data.availableEpics.map((epic) => {
+                    const active = filters.state.epic === epic.name;
                     return (
                       <button
                         key={epic.name}
                         type="button"
-                        onClick={() => onToggleEpic(epic.name)}
+                        onClick={() => {
+                          actions.onToggleEpic(epic.name);
+                          closeIfMobile();
+                        }}
                         className={cn(
                           "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
                           active
@@ -395,7 +430,7 @@ export function Sidebar({
           )}
 
           {/* 4. Tags (collapsible, vertical multi-select with zero shift) */}
-          {availableTags.length > 0 && (
+          {data.availableTags.length > 0 && (
             <div>
               <div className="flex items-center justify-between px-2 pb-1">
                 <button
@@ -408,29 +443,36 @@ export function Sidebar({
                   ) : (
                     <ChevronRight className="h-3 w-3" />
                   )}
-                  <span>标签</span>
+                  <span>{t("sidebar.tags")}</span>
                 </button>
 
-                {hasActiveFilters && (
+                {filters.hasActive && (
                   <button
                     type="button"
-                    onClick={onClearFilters}
+                    onClick={() => {
+                      actions.onClearFilters();
+                      closeIfMobile();
+                    }}
                     className="text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
                   >
-                    清除
+                    {t("common.clear")}
                   </button>
                 )}
               </div>
 
               {tagsExpanded && (
                 <div className="space-y-0.5">
-                  {availableTags.map((tag) => {
-                    const selected = filters.tags.includes(tag.name);
+                  {data.availableTags.map((tag) => {
+                    const selected = filters.state.tags.includes(tag.name);
                     return (
                       <button
                         key={tag.name}
                         type="button"
-                        onClick={() => onToggleTag(tag.name)}
+                        aria-pressed={selected}
+                        onClick={() => {
+                          actions.onToggleTag(tag.name);
+                          closeIfMobile();
+                        }}
                         className={cn(
                           "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
                           selected
@@ -438,16 +480,16 @@ export function Sidebar({
                             : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
                         )}
                       >
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <Check
-                            className={cn(
-                              "h-3 w-3 shrink-0 transition-opacity",
-                              selected
-                                ? "text-fg opacity-100"
-                                : "opacity-0"
-                            )}
-                          />
-                          <span className="truncate">#{tag.name}</span>
+                        <span className="flex min-w-0 items-center gap-2">
+                          <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                            <Hash
+                              className={cn(
+                                "h-3 w-3 transition-colors",
+                                selected ? "text-primary" : "text-fg-subtle"
+                              )}
+                            />
+                          </span>
+                          <span className="truncate">{tag.name}</span>
                         </span>
                         <span className="font-mono text-[10.5px] text-fg-muted tabular-nums shrink-0">
                           {tag.count}
@@ -465,15 +507,18 @@ export function Sidebar({
         <div className="shrink-0 border-t border-line px-2.5 py-1.5">
           <button
             type="button"
-            onClick={onOpenArchive}
+            onClick={() => {
+              closeIfMobile();
+              actions.onOpenArchive();
+            }}
             className="flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium text-fg-secondary transition-colors duration-100 hover:bg-surface-hover hover:text-fg cursor-pointer"
           >
             <span className="flex items-center gap-2">
               <Archive className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-              <span>归档</span>
+              <span>{t("sidebar.archive")}</span>
             </span>
             <span className="font-mono text-[11px] text-fg-muted tabular-nums">
-              {archivedCount}
+              {data.archivedCount}
             </span>
           </button>
         </div>
@@ -482,7 +527,7 @@ export function Sidebar({
         <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line px-3 py-2.5">
           <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-medium text-fg-secondary">
             <User className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
-            <span className="truncate">{username || "admin"}</span>
+            <span className="truncate">{data.username || "admin"}</span>
           </div>
 
           <div className="flex items-center gap-0.5 shrink-0">
@@ -490,29 +535,35 @@ export function Sidebar({
               <TooltipTrigger asChild>
                 <button
                   type="button"
-                  onClick={onOpenSettings}
-                  aria-label="设置"
+                  onClick={() => {
+                    closeIfMobile();
+                    actions.onOpenSettings();
+                  }}
+                  aria-label={t("sidebar.settings")}
                   className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
                 >
                   <Settings className="h-3.5 w-3.5" />
                 </button>
               </TooltipTrigger>
-              <TooltipContent>设置</TooltipContent>
+              <TooltipContent>{t("sidebar.settings")}</TooltipContent>
             </Tooltip>
 
-            {!authDisabled && (
+            {!data.authDisabled && (
               <Tooltip>
                 <TooltipTrigger asChild>
                   <button
                     type="button"
-                    onClick={onLogout}
-                    aria-label="退出登录"
+                    onClick={() => {
+                      closeIfMobile();
+                      actions.onLogout();
+                    }}
+                    aria-label={t("sidebar.logout")}
                     className="inline-flex h-6.5 w-6.5 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
                   >
                     <LogOut className="h-3.5 w-3.5" />
                   </button>
                 </TooltipTrigger>
-                <TooltipContent>退出登录</TooltipContent>
+                <TooltipContent>{t("sidebar.logout")}</TooltipContent>
               </Tooltip>
             )}
           </div>
@@ -527,24 +578,31 @@ export function Sidebar({
       <aside
         className={cn(
           "hidden lg:block shrink-0 overflow-hidden transition-[width] duration-200 ease-out border-line",
-          openDesktop ? "w-56 border-r" : "w-0 border-r-0"
+          layout.openDesktop ? "w-56 border-r" : "w-0 border-r-0"
         )}
       >
         <div className="sticky top-0 h-screen w-56">{renderContent(false)}</div>
       </aside>
 
-      {/* Mobile Slide-out Drawer (< lg) */}
-      {openMobile && (
-        <div className="fixed inset-0 z-40 lg:hidden">
-          <div
-            onClick={onCloseMobile}
-            className="fixed inset-0 bg-overlay backdrop-blur-[1px]"
-          />
-          <div className="fixed inset-y-0 left-0 z-40 h-full w-56 border-r border-line-strong shadow-[var(--wlp-shadow-drawer)]">
-            {renderContent(true)}
-          </div>
-        </div>
-      )}
+      {/* Mobile Radix Slide-out Sheet (< lg) */}
+      <Sheet
+        open={layout.openMobile}
+        onOpenChange={(open) => {
+          if (!open) layout.onCloseMobile();
+        }}
+      >
+        <SheetContent
+          side="left"
+          hideClose
+          className="w-56 p-0 lg:hidden"
+        >
+          <SheetTitle className="sr-only">{t("sidebar.navigation")}</SheetTitle>
+          <SheetDescription className="sr-only">
+            {t("brand.name")}
+          </SheetDescription>
+          {renderContent(true)}
+        </SheetContent>
+      </Sheet>
     </>
   );
 }

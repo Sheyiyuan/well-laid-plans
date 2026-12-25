@@ -1,4 +1,4 @@
-import { and, desc, eq, ne } from "drizzle-orm";
+import { and, desc, eq, lte, ne } from "drizzle-orm";
 import { apiKeys, sessions, users, type SlateDb } from "../db/schema.js";
 import { timingSafeEqual } from "./logic.js";
 import { SlateError } from "./service.js";
@@ -10,6 +10,12 @@ export const DEFAULT_PBKDF2_ITERATIONS = 50_000;
 export const MIN_PBKDF2_ITERATIONS = 10_000;
 export const MAX_PBKDF2_ITERATIONS = 100_000;
 export const API_KEY_LAST_USED_THROTTLE_MS = 5 * 60 * 1000;
+export const SESSION_PRUNE_THROTTLE_MS = 60 * 60 * 1000;
+let lastSessionPruneAt = 0;
+
+export function resetSessionPruneThrottle(): void {
+  lastSessionPruneAt = 0;
+}
 const PBKDF2_KEY_BITS = 256;
 const SALT_BYTES = 16;
 const DUMMY_SALT_HEX = "000102030405060708090a0b0c0d0e0f";
@@ -335,6 +341,15 @@ export class AuthService {
     return rows.length > 0;
   }
 
+  private async pruneExpiredSessions(nowMs: number): Promise<void> {
+    if (nowMs - lastSessionPruneAt < SESSION_PRUNE_THROTTLE_MS) {
+      return;
+    }
+    const nowIso = new Date(nowMs).toISOString();
+    await this.db.delete(sessions).where(lte(sessions.expiresAt, nowIso));
+    lastSessionPruneAt = nowMs;
+  }
+
   private async createSession(userId: string): Promise<string> {
     const rawToken = generateRandomHex(32);
     const tokenHash = await sha256Hex(rawToken);
@@ -342,6 +357,8 @@ export class AuthService {
     const expiresAt = new Date(
       now.getTime() + SESSION_TTL_SECONDS * 1000,
     ).toISOString();
+
+    await this.pruneExpiredSessions(now.getTime());
 
     await this.db.insert(sessions).values({
       id: crypto.randomUUID(),

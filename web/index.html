@@ -22,6 +22,22 @@
         var d = document.documentElement;
         d.dataset.theme = t;
         d.style.colorScheme = valid[t];
+
+        var l = "";
+        try {
+          var sl = localStorage.getItem("wlp.locale");
+          if (sl === "zh-CN" || sl === "en") l = sl;
+        } catch (e) {}
+        if (!l) {
+          var nav =
+            (navigator.languages && navigator.languages[0]) ||
+            navigator.language ||
+            "";
+          l = !nav || /^zh/i.test(nav) ? "zh-CN" : "en";
+        }
+        d.lang = l;
+        d.dataset.locale = l;
+        document.title = l === "en" ? "Well-Laid Plans" : "计划妥当";
       })();
     </script>
   </head>

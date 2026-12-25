@@ -92,31 +92,6 @@ export interface FilterState {
   archived?: "exclude" | "only" | "include";
 }
 
-export interface SavedViewPayload {
-  projectId?: string;
-  bucket?: Bucket;
-  tag?: string;
-  tags?: string[];
-  type?: TaskType;
-  quadrant?: Quadrant;
-  priority?: Priority;
-  urgency?: Urgency;
-  epic?: string;
-  q?: string;
-  unblockedOnly?: boolean;
-  archived?: "exclude" | "only" | "include";
-}
-
-export interface SavedView {
-  id: string;
-  name: string;
-  viewMode?: ViewMode;
-  layout?: ViewMode;
-  filters?: SavedViewPayload;
-  filter?: SavedViewPayload;
-  createdAt?: string;
-}
-
 export interface TasksResponse {
   tasks: Task[];
   total?: number;
@@ -157,6 +132,7 @@ export interface UpdateTaskInput {
   externalRefs?: ExternalRef[];
   sortOrder?: number;
   archived?: boolean;
+  expectedUpdatedAt?: string;
 }
 
 export interface AppSettings {

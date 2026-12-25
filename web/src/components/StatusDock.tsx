@@ -1,5 +1,6 @@
 import { StatusGlyph } from "@/components/TaskIcons";
-import { BUCKET_META, BUCKETS } from "@/lib/constants";
+import { BUCKETS } from "@/lib/constants";
+import { getBucketLabel, useI18n } from "@/lib/i18n";
 import type { Bucket } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -22,14 +23,16 @@ export function StatusDock({
   onToggleShowDone,
   registerCellRef,
 }: StatusDockProps) {
+  const { locale, t } = useI18n();
+
   return (
     <div
       role="toolbar"
-      aria-label="状态停靠栏"
+      aria-label={t("matrix.statusDock")}
       className="grid h-11 w-full shrink-0 grid-cols-5 divide-x divide-line border-t border-line bg-surface select-none"
     >
       {BUCKETS.map((bucket) => {
-        const meta = BUCKET_META[bucket];
+        const label = getBucketLabel(bucket, locale);
         const count = counts[bucket] ?? 0;
         const isDone = bucket === "done";
         const isActive = isDone ? showDone : highlightedBuckets.has(bucket);
@@ -41,6 +44,7 @@ export function StatusDock({
             ref={(el) => registerCellRef(bucket, el)}
             type="button"
             aria-pressed={isActive}
+            aria-label={`${label} ${count}`}
             onClick={() =>
               isDone ? onToggleShowDone() : onToggleBucketHighlight(bucket)
             }
@@ -61,7 +65,7 @@ export function StatusDock({
                 isDragOver && "scale-125"
               )}
             />
-            <span className="hidden sm:inline truncate">{meta.label}</span>
+            <span className="hidden sm:inline truncate">{label}</span>
             <span className="font-mono text-[11.5px] text-fg-muted tabular-nums">
               {count}
             </span>

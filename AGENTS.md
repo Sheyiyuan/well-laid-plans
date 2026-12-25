@@ -11,6 +11,9 @@ This document defines the architecture, design constraints, and verification gat
   - `src/entry-cf.ts`: Cloudflare Workers + D1 + Static Assets entrypoint.
   - `src/entry-node.ts`: Node 22 / Docker (`@libsql/client`) entrypoint.
 - `web/`: React 19 + TypeScript + Tailwind CSS v4 + shadcn/ui (Radix) + `lucide-react` frontend, built to `dist/web`.
+  - `web/src/lib/theme.ts`, `web/src/index.css`: 4-theme semantic CSS variable system (`Pure Light`, `Parchment`, `Tokyo Night`, `One Dark Pro`) with zero-FOUC boot script.
+  - `web/src/lib/i18n.ts`: Zero-dependency strongly typed `zh-CN` / `en` i18n (browser-language auto-detect + `localStorage` persistence).
+  - `web/src/hooks/useWorkspace.ts`, `web/src/components/{matrix,detail,settings}/`: Workspace state/URL deep-link sync and modularized UI components.
 - `cli/`: Zero-dependency Go agent-native CLI (`wlp`), built with `CGO_ENABLED=0`.
 - `skills/well-laid-plans/SKILL.md`: User-facing companion Agent Skill for operating `wlp`.
 - `tests/`: Automated backend, security, transaction, and MCP regression tests (`node:test`).
@@ -26,16 +29,18 @@ This document defines the architecture, design constraints, and verification gat
 2. **Database & Data Integrity**
    - `src/db/schema.ts`, `src/db/migrations/0000_init.sql`, and `src/db/init.ts` MUST stay aligned whenever columns or tables change.
    - Multi-statement destructive writes (such as snapshot import) MUST validate references in memory first and execute atomically via `SqlExecutor.batch`.
-   - Sequence allocation (`projects.next_seq`) MUST remain atomic (`UPDATE ... RETURNING`).
+   - Sequence allocation (`projects.next_seq`) MUST remain atomic (`UPDATE ... RETURNING`), and `projects.prefix` MUST stay unique (auto-disambiguated when omitted; `409 Conflict` on explicit collision).
    - Never expose permanent task/project deletion via MCP or `wlp` CLI; permanent deletion is reserved for human-confirmed actions in the Web UI, and unarchived tasks cannot be deleted.
+   - Task mutations support opt-in optimistic concurrency (`expectedUpdatedAt` / `If-Match` + `ETag`), returning `409` (`CONFLICT_STALE_TASK`) with `currentTask` on stale writes.
 
 3. **Security Boundaries**
-   - Never reflect arbitrary `Origin` headers with `Access-Control-Allow-Credentials: true`; cross-origin access is opt-in via `WLP_ALLOWED_ORIGINS`.
-   - Administrative and destructive endpoints (`/api/keys`, `/api/auth/password`, `/api/import`, `/api/export`, `DELETE /api/projects/:id`, `PATCH /api/settings`) MUST require a browser `session` (never `api_key` or `env_token`).
+   - Never reflect arbitrary `Origin` headers with `Access-Control-Allow-Credentials: true`; cross-origin access is opt-in via `WLP_ALLOWED_ORIGINS`. Cookie-authenticated mutations MUST enforce same-origin/allowlist `Origin` or `Sec-Fetch-Site` and `Content-Type: application/json` CSRF checks, and invalid non-empty `Authorization` headers MUST fail closed (`401`) without falling back to cookies.
+   - Administrative and destructive endpoints (`/api/keys`, `/api/auth/password`, `/api/import`, `/api/export`, `DELETE /api/projects/:id`, `DELETE /api/tasks/:code`, `DELETE /api/tasks/:code/notes/:noteId`, `DELETE /api/views/:id`, `PATCH /api/settings`) MUST require a browser `session` (never `api_key` or `env_token`).
    - Validate all external reference URLs on both backend and frontend to permit only `http:`, `https:`, and `mailto:` protocols.
 
-4. **Frontend UI & Visual Standard**
-   - Follow Apple Web flat-minimal aesthetics: pure white `#FFFFFF` primary surface, 90% neutral monochrome + restrained low-saturation semantic accents, `1px` hairlines, no nested rounded card clutter.
+4. **Frontend UI, Themes & i18n Standard**
+   - Follow Apple Web flat-minimal aesthetics across all 4 built-in themes (`Pure Light`, `Parchment`, `Tokyo Night`, `One Dark Pro`): restrained semantic accents, `1px` hairlines, no nested rounded card clutter. Always use semantic theme classes/variables (`bg-surface`, `text-fg`, `border-line`, `--wlp-*`) and NEVER hardcode light-only colors (`bg-white`, `*-neutral-*`, `#1D1D1F`, etc.) in components.
+   - Keep all visible Web UI copy localized in `web/src/lib/i18n.ts` (`zh-CN` and `en` dictionaries stay strictly parity-checked by TypeScript); theme display names remain English in all locales.
    - **Zero emoji anywhere** in code, UI copy, seed data, CLI output, or documentation. Use `lucide-react` icons in Web UI.
    - **Zero layout or font-weight jitter**: never swap `font-weight` on hover/active states, never inject hover-only buttons that shift flex width, keep dialogs fixed-size with internal scrolling, and reserve fixed height for inline feedback lines.
    - All destructive UI actions (delete project, revoke API key, delete note, permanently delete archived task, replace-import) MUST go through the unified `ConfirmDialog` (`useConfirm`).

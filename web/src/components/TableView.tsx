@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { Lock } from "lucide-react";
+import { useMemo, useState } from "react";
+import { ArrowDown, ArrowUp, ArrowUpDown, Lock } from "lucide-react";
 import {
   BucketPill,
   PriorityPill,
@@ -19,13 +19,13 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import {
-  BUCKET_META,
   BUCKETS,
   PRIORITIES,
   PRIORITY_META,
   URGENCIES,
   URGENCY_META,
 } from "@/lib/constants";
+import { getBucketLabel, getUrgencyLabel, useI18n } from "@/lib/i18n";
 import type {
   Bucket,
   Priority,
@@ -45,11 +45,60 @@ interface TableViewProps {
   onPatchTask: (code: string, patch: UpdateTaskInput) => void;
 }
 
+type SortKey = "bucket" | "priority" | "urgency" | "updatedAt";
+type SortDirection = "asc" | "desc";
+
+interface SortState {
+  key: SortKey;
+  direction: SortDirection;
+}
+
 interface TaskGroup {
   key: string;
   label: string;
   tasks: Task[];
   doneCount: number;
+}
+
+const BUCKET_RANK: Record<Bucket, number> = {
+  in_progress: 0,
+  ready: 1,
+  watch: 2,
+  needs_decision: 3,
+  done: 4,
+};
+
+const PRIORITY_RANK: Record<Priority, number> = {
+  P0: 0,
+  P1: 1,
+  P2: 2,
+  P3: 3,
+};
+
+const URGENCY_RANK: Record<Urgency, number> = {
+  urgent: 0,
+  soon: 1,
+  normal: 2,
+  none: 3,
+};
+
+function compareTasks(a: Task, b: Task, sort: SortState): number {
+  let diff = 0;
+  if (sort.key === "bucket") {
+    diff = BUCKET_RANK[a.bucket] - BUCKET_RANK[b.bucket];
+  } else if (sort.key === "priority") {
+    diff = PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority];
+  } else if (sort.key === "urgency") {
+    diff = URGENCY_RANK[a.urgency] - URGENCY_RANK[b.urgency];
+  } else if (sort.key === "updatedAt") {
+    const ta = a.updatedAt ? Date.parse(a.updatedAt) || 0 : 0;
+    const tb = b.updatedAt ? Date.parse(b.updatedAt) || 0 : 0;
+    diff = ta - tb;
+  }
+  if (diff === 0) {
+    diff = a.code.localeCompare(b.code);
+  }
+  return sort.direction === "asc" ? diff : -diff;
 }
 
 export function TableView({
@@ -60,10 +109,32 @@ export function TableView({
   onSelectTask,
   onPatchTask,
 }: TableViewProps) {
+  const { locale, t, formatRelativeTime } = useI18n();
+  const [sort, setSort] = useState<SortState | null>(null);
+
+  function handleCycleSort(key: SortKey) {
+    setSort((prev) => {
+      if (!prev || prev.key !== key) {
+        return { key, direction: key === "updatedAt" ? "desc" : "asc" };
+      }
+      const firstDir: SortDirection = key === "updatedAt" ? "desc" : "asc";
+      const secondDir: SortDirection = firstDir === "asc" ? "desc" : "asc";
+      if (prev.direction === firstDir) {
+        return { key, direction: secondDir };
+      }
+      return null;
+    });
+  }
+
+  const sortedTasks = useMemo(() => {
+    if (!sort) return tasks;
+    return [...tasks].sort((a, b) => compareTasks(a, b, sort));
+  }, [tasks, sort]);
+
   const tasksByCode = useMemo(() => {
     const map = new Map<string, Task>();
-    for (const t of allTasks ?? tasks) {
-      map.set(t.code.toUpperCase(), t);
+    for (const item of allTasks ?? tasks) {
+      map.set(item.code.toUpperCase(), item);
     }
     return map;
   }, [allTasks, tasks]);
@@ -74,36 +145,69 @@ export function TableView({
         {
           key: "__all__",
           label: "",
-          tasks,
-          doneCount: tasks.filter((t) => t.bucket === "done").length,
+          tasks: sortedTasks,
+          doneCount: sortedTasks.filter((item) => item.bucket === "done")
+            .length,
         },
       ];
     }
 
     const map = new Map<string, Task[]>();
-    for (const task of tasks) {
+    for (const task of sortedTasks) {
       const key = task.epic?.trim() || "__none__";
       const list = map.get(key);
       if (list) list.push(task);
       else map.set(key, [task]);
     }
 
+    const noEpicLabel = t("table.noEpic");
     const result: TaskGroup[] = [];
     for (const [key, list] of map.entries()) {
       result.push({
         key,
-        label: key === "__none__" ? "未归属系列" : key,
+        label: key === "__none__" ? noEpicLabel : key,
         tasks: list,
-        doneCount: list.filter((t) => t.bucket === "done").length,
+        doneCount: list.filter((item) => item.bucket === "done").length,
       });
     }
     result.sort((a, b) => {
       if (a.key === "__none__") return 1;
       if (b.key === "__none__") return -1;
-      return a.label.localeCompare(b.label, "zh-CN");
+      return a.label.localeCompare(b.label, locale);
     });
     return result;
-  }, [tasks, groupByEpic]);
+  }, [sortedTasks, groupByEpic, locale, t]);
+
+  function renderSortButton(key: SortKey, label: string, alignRight = false) {
+    const active = sort?.key === key;
+    const dir = active ? sort.direction : null;
+    return (
+      <button
+        type="button"
+        onClick={() => handleCycleSort(key)}
+        aria-label={t("table.sortBy", { column: label })}
+        className={cn(
+          "group inline-flex items-center gap-1 rounded px-0.5 py-0.5 text-[11px] font-normal transition-colors hover:text-fg focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-fg-muted cursor-pointer",
+          alignRight && "flex-row-reverse",
+          active ? "text-fg" : "text-fg-muted"
+        )}
+      >
+        <span>{label}</span>
+        {dir === "asc" ? (
+          <ArrowUp className="h-3 w-3 shrink-0 text-fg" />
+        ) : dir === "desc" ? (
+          <ArrowDown className="h-3 w-3 shrink-0 text-fg" />
+        ) : (
+          <ArrowUpDown className="h-3 w-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-60" />
+        )}
+      </button>
+    );
+  }
+
+  function ariaSortFor(key: SortKey): "ascending" | "descending" | "none" {
+    if (sort?.key !== key) return "none";
+    return sort.direction === "asc" ? "ascending" : "descending";
+  }
 
   function renderRow(task: Task) {
     const project = projectsById[task.projectId];
@@ -118,19 +222,28 @@ export function TableView({
       if (depTask?.bucket === "done") return false;
       return true;
     });
+    const sep = t("table.depSeparator");
     const blockedTooltip =
       unresolvedDeps.length > 0
-        ? `阻塞于 ${unresolvedDeps.join("、")}`
+        ? t("table.blockedBy", { deps: unresolvedDeps.join(sep) })
         : task.dependsOn.length > 0
-          ? `阻塞于 ${task.dependsOn.join("、")}`
-          : "存在未解决依赖";
+          ? t("table.blockedBy", { deps: task.dependsOn.join(sep) })
+          : t("table.blockedFallback");
 
     return (
       <tr
         key={task.code}
+        tabIndex={0}
         onClick={() => onSelectTask(task)}
+        onKeyDown={(e) => {
+          if (e.target !== e.currentTarget) return;
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onSelectTask(task);
+          }
+        }}
         className={cn(
-          "group border-b border-line transition-colors duration-100 hover:bg-surface-secondary/70 cursor-pointer",
+          "group border-b border-line transition-colors duration-100 hover:bg-surface-secondary/70 focus-visible:bg-surface-secondary/85 focus-visible:outline-none cursor-pointer",
           isDone && "opacity-55"
         )}
       >
@@ -207,7 +320,7 @@ export function TableView({
                 <SelectItem key={b} value={b}>
                   <span className="inline-flex items-center gap-2 whitespace-nowrap">
                     <StatusGlyph bucket={b} size={9} />
-                    {BUCKET_META[b].label}
+                    {getBucketLabel(b, locale)}
                   </span>
                 </SelectItem>
               ))}
@@ -281,7 +394,7 @@ export function TableView({
                         URGENCY_META[u].dot
                       )}
                     />
-                    {URGENCY_META[u].label}
+                    {getUrgencyLabel(u, locale)}
                   </span>
                 </SelectItem>
               ))}
@@ -290,7 +403,7 @@ export function TableView({
         </td>
 
         {/* Next Action (hidden on < md) */}
-        <td className="hidden md:table-cell max-w-[260px] py-2.5 pl-2 pr-1">
+        <td className="hidden md:table-cell max-w-[240px] py-2.5 pl-2 pr-1">
           {task.nextAction ? (
             <span className="block truncate text-[12px] text-fg-muted">
               {task.nextAction}
@@ -298,6 +411,11 @@ export function TableView({
           ) : (
             <span className="text-[12px] text-fg-subtle">—</span>
           )}
+        </td>
+
+        {/* Updated relative time (hidden on < lg) */}
+        <td className="hidden lg:table-cell w-[72px] whitespace-nowrap py-2.5 pl-2 pr-1 text-right font-mono text-[11px] text-fg-muted tabular-nums">
+          {task.updatedAt ? formatRelativeTime(task.updatedAt) : "—"}
         </td>
       </tr>
     );
@@ -309,29 +427,46 @@ export function TableView({
         <thead>
           <tr className="border-b border-line text-[11px] font-normal text-fg-muted">
             <th className="py-2.5 pl-1 pr-1.5 sm:pr-2 font-normal whitespace-nowrap">
-              编号
+              {t("table.code")}
             </th>
-            <th className="py-2.5 px-1.5 sm:px-2 font-normal">标题</th>
-            <th className="py-2.5 px-1 sm:px-1.5 font-normal whitespace-nowrap">
-              状态
+            <th className="py-2.5 px-1.5 sm:px-2 font-normal">
+              {t("table.title")}
             </th>
-            <th className="py-2.5 px-1 sm:px-1.5 font-normal whitespace-nowrap">
-              优先级
+            <th
+              aria-sort={ariaSortFor("bucket")}
+              className="py-2 px-1 sm:px-1.5 font-normal whitespace-nowrap"
+            >
+              {renderSortButton("bucket", t("table.status"))}
             </th>
-            <th className="py-2.5 px-1 sm:px-1.5 font-normal whitespace-nowrap">
-              紧急度
+            <th
+              aria-sort={ariaSortFor("priority")}
+              className="py-2 px-1 sm:px-1.5 font-normal whitespace-nowrap"
+            >
+              {renderSortButton("priority", t("table.priority"))}
+            </th>
+            <th
+              aria-sort={ariaSortFor("urgency")}
+              className="py-2 px-1 sm:px-1.5 font-normal whitespace-nowrap"
+            >
+              {renderSortButton("urgency", t("table.urgency"))}
             </th>
             <th className="hidden md:table-cell py-2.5 pl-2 pr-1 font-normal whitespace-nowrap">
-              下一步
+              {t("table.nextAction")}
+            </th>
+            <th
+              aria-sort={ariaSortFor("updatedAt")}
+              className="hidden lg:table-cell py-2 pl-2 pr-1 text-right font-normal whitespace-nowrap"
+            >
+              {renderSortButton("updatedAt", t("table.updated"), true)}
             </th>
           </tr>
         </thead>
 
-        {tasks.length === 0 ? (
+        {sortedTasks.length === 0 ? (
           <tbody>
             <tr>
               <td
-                colSpan={6}
+                colSpan={7}
                 className="py-16 text-center text-xs text-fg-subtle"
               >
                 —
@@ -347,7 +482,7 @@ export function TableView({
             return (
               <tbody key={group.key}>
                 <tr className="border-b border-line bg-surface-secondary/80">
-                  <td colSpan={6} className="px-1 py-2">
+                  <td colSpan={7} className="px-1 py-2">
                     <div className="flex items-center gap-2.5">
                       <span className="text-[12px] font-medium text-fg">
                         {group.label}
@@ -369,7 +504,7 @@ export function TableView({
             );
           })
         ) : (
-          <tbody>{tasks.map(renderRow)}</tbody>
+          <tbody>{sortedTasks.map(renderRow)}</tbody>
         )}
       </table>
     </div>

@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import test from "node:test";
 import { createClient, type Client, type InArgs } from "@libsql/client";
 import { drizzle } from "drizzle-orm/libsql";
+import { getTableConfig } from "drizzle-orm/sqlite-core";
 import { createApp, parseAllowedOrigins } from "../src/app.js";
-import { LoginRateLimiter } from "../src/core/auth.js";
+import {
+  AuthService,
+  LoginRateLimiter,
+  resetSessionPruneThrottle,
+} from "../src/core/auth.js";
 import { SlateError, SlateService } from "../src/core/service.js";
 import { CreateProjectSchema, CreateTaskSchema } from "../src/core/types.js";
 import { ensureSchema, type SqlExecutor, type SqlStatement } from "../src/db/init.js";
-import { schema, type SlateDb } from "../src/db/schema.js";
+import { schema, sessions, type SlateDb } from "../src/db/schema.js";
 
 interface TestEnv {
   client: Client;
@@ -867,5 +874,512 @@ test("MCP 2025-03-26 annotations, compact JSON, JSON-RPC edge cases, batch cap, 
     assert.equal(batchBody.error?.code, -32600);
   } finally {
     env.close();
+  }
+});
+
+test("P2-1: Optimistic locking via expectedUpdatedAt & If-Match on REST and MCP", async () => {
+  const env = await createTestEnv();
+  try {
+    const app = createApp(() => ({
+      db: env.db,
+      executor: env.executor,
+      ensureReady: async () => {},
+      authDisabled: true,
+      runtime: "node",
+    }));
+
+    const proj = await env.service.createProject(
+      CreateProjectSchema.parse({ id: "opt", name: "Optimistic", prefix: "OPT" }),
+    );
+    const created = await env.service.createTask(
+      CreateTaskSchema.parse({
+        projectId: proj.id,
+        title: "Initial title",
+        detailMd: "Detailed markdown body",
+      }),
+    );
+
+    // 1. GET /api/tasks/:code sets weak ETag matching task.updatedAt
+    const getRes = await app.request(`/api/tasks/${created.code}`);
+    assert.equal(getRes.status, 200);
+    const initialEtag = getRes.headers.get("etag");
+    assert.equal(initialEtag, `W/"${created.updatedAt}"`);
+
+    // 2. PATCH with matching expectedUpdatedAt succeeds and returns new ETag
+    const patch1Res = await app.request(`/api/tasks/${created.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Updated via body",
+        expectedUpdatedAt: created.updatedAt,
+      }),
+    });
+    assert.equal(patch1Res.status, 200);
+    const patch1Body = (await patch1Res.json()) as {
+      task: { title: string; updatedAt: string };
+    };
+    assert.equal(patch1Body.task.title, "Updated via body");
+    assert.notEqual(patch1Body.task.updatedAt, created.updatedAt);
+    assert.equal(
+      patch1Res.headers.get("etag"),
+      `W/"${patch1Body.task.updatedAt}"`,
+    );
+
+    // 3. PATCH with stale expectedUpdatedAt returns 409 with CONFLICT_STALE_TASK & currentTask
+    const staleBodyRes = await app.request(`/api/tasks/${created.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title: "Stale overwrite",
+        expectedUpdatedAt: created.updatedAt,
+      }),
+    });
+    assert.equal(staleBodyRes.status, 409);
+    const staleBodyJson = (await staleBodyRes.json()) as {
+      error: string;
+      code: string;
+      currentTask: { title: string; updatedAt: string; detailMd: string };
+    };
+    assert.equal(staleBodyJson.code, "CONFLICT_STALE_TASK");
+    assert.equal(staleBodyJson.currentTask.title, "Updated via body");
+    assert.equal(staleBodyJson.currentTask.updatedAt, patch1Body.task.updatedAt);
+    assert.equal(staleBodyJson.currentTask.detailMd, "Detailed markdown body");
+
+    // 4. PATCH with matching If-Match header (W/"...") succeeds
+    const ifMatchOkRes = await app.request(`/api/tasks/${created.code}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "If-Match": `W/"${patch1Body.task.updatedAt}"`,
+      },
+      body: JSON.stringify({ title: "Updated via If-Match" }),
+    });
+    assert.equal(ifMatchOkRes.status, 200);
+    const ifMatchOkBody = (await ifMatchOkRes.json()) as {
+      task: { title: string; updatedAt: string };
+    };
+    assert.equal(ifMatchOkBody.task.title, "Updated via If-Match");
+    assert.equal(
+      ifMatchOkRes.headers.get("etag"),
+      `W/"${ifMatchOkBody.task.updatedAt}"`,
+    );
+
+    // 5. PATCH with stale If-Match header returns 409
+    const staleIfMatchRes = await app.request(`/api/tasks/${created.code}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "If-Match": `"${patch1Body.task.updatedAt}"`,
+      },
+      body: JSON.stringify({ title: "Stale If-Match" }),
+    });
+    assert.equal(staleIfMatchRes.status, 409);
+    const staleIfMatchJson = (await staleIfMatchRes.json()) as {
+      code: string;
+      currentTask: { title: string; updatedAt: string };
+    };
+    assert.equal(staleIfMatchJson.code, "CONFLICT_STALE_TASK");
+    assert.equal(staleIfMatchJson.currentTask.title, "Updated via If-Match");
+
+    // 6. Mismatched If-Match header vs body.expectedUpdatedAt returns 400
+    const mismatchRes = await app.request(`/api/tasks/${created.code}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "If-Match": `W/"${created.updatedAt}"`,
+      },
+      body: JSON.stringify({
+        title: "Mismatch",
+        expectedUpdatedAt: ifMatchOkBody.task.updatedAt,
+      }),
+    });
+    assert.equal(mismatchRes.status, 400);
+
+    // 6b. Malformed empty If-Match headers return 400 instead of silently disabling checks
+    for (const badIfMatch of ['""', 'W/""', 'W/"   "', "   "]) {
+      const badIfMatchRes = await app.request(`/api/tasks/${created.code}`, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "If-Match": badIfMatch,
+        },
+        body: JSON.stringify({ title: "Malformed If-Match" }),
+      });
+      assert.equal(
+        badIfMatchRes.status,
+        400,
+        `Expected 400 for malformed If-Match: ${badIfMatch}`,
+      );
+    }
+
+    // 7. If-Match: * and omitted version preserve backward-compatible last-write-wins
+    const wildcardRes = await app.request(`/api/tasks/${created.code}`, {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        "If-Match": "*",
+      },
+      body: JSON.stringify({ title: "Wildcard LWW" }),
+    });
+    assert.equal(wildcardRes.status, 200);
+
+    const omittedRes = await app.request(`/api/tasks/${created.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: "Omitted version LWW" }),
+    });
+    assert.equal(omittedRes.status, 200);
+    const latestAfterRest = (await omittedRes.json()) as {
+      task: { updatedAt: string };
+    };
+
+    // 8. MCP upsert_task & move_task optimistic locking
+    const callMcpTool = async (name: string, args: Record<string, unknown>) => {
+      const res = await app.request("/mcp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as {
+        result: { isError?: boolean; content: Array<{ text: string }> };
+      };
+      return {
+        isError: Boolean(body.result.isError),
+        payload: JSON.parse(body.result.content[0].text) as Record<string, unknown>,
+      };
+    };
+
+    // Stale upsert_task -> isError: true with CONFLICT_STALE_TASK & compact TaskSummary
+    const staleMcpUpsert = await callMcpTool("upsert_task", {
+      code: created.code,
+      title: "Stale MCP edit",
+      expectedUpdatedAt: created.updatedAt,
+    });
+    assert.equal(staleMcpUpsert.isError, true);
+    assert.equal(staleMcpUpsert.payload.code, "CONFLICT_STALE_TASK");
+    const staleUpsertCurrent = staleMcpUpsert.payload.currentTask as Record<string, unknown>;
+    assert.equal(staleUpsertCurrent.title, "Omitted version LWW");
+    assert.equal("detailMd" in staleUpsertCurrent, false);
+
+    // Matching upsert_task succeeds
+    const okMcpUpsert = await callMcpTool("upsert_task", {
+      code: created.code,
+      nextAction: "Next via MCP",
+      expectedUpdatedAt: latestAfterRest.task.updatedAt,
+    });
+    assert.equal(okMcpUpsert.isError, false);
+    const updatedViaMcp = okMcpUpsert.payload.task as { updatedAt: string };
+
+    // Stale move_task with note -> fails with conflict and does NOT append note
+    const staleMcpMove = await callMcpTool("move_task", {
+      code: created.code,
+      bucket: "in_progress",
+      note: "Should not be appended",
+      expectedUpdatedAt: latestAfterRest.task.updatedAt,
+    });
+    assert.equal(staleMcpMove.isError, true);
+    assert.equal(staleMcpMove.payload.code, "CONFLICT_STALE_TASK");
+    assert.equal(
+      "detailMd" in (staleMcpMove.payload.currentTask as Record<string, unknown>),
+      false,
+    );
+    const afterStaleMove = await env.service.getTask(created.code);
+    assert.equal(afterStaleMove?.notes.length, 0);
+    assert.equal(afterStaleMove?.task.bucket, "ready");
+
+    // Matching move_task with note -> succeeds, appends note, and returns post-note task.updatedAt
+    const okMcpMove = await callMcpTool("move_task", {
+      code: created.code,
+      bucket: "in_progress",
+      note: "Moved safely",
+      expectedUpdatedAt: updatedViaMcp.updatedAt,
+    });
+    assert.equal(okMcpMove.isError, false);
+    const movedTaskPayload = okMcpMove.payload.task as { updatedAt: string };
+    const movedNotePayload = okMcpMove.payload.note as { createdAt: string };
+    assert.equal(movedTaskPayload.updatedAt, movedNotePayload.createdAt);
+    const afterOkMove = await env.service.getTask(created.code);
+    assert.equal(afterOkMove?.task.bucket, "in_progress");
+    assert.equal(afterOkMove?.notes.length, 1);
+    assert.equal(afterOkMove?.notes[0].content, "Moved safely");
+    assert.equal(movedTaskPayload.updatedAt, afterOkMove?.task.updatedAt);
+
+    // Immediate upsert_task using move_task's returned task.updatedAt succeeds without 409
+    const followUpMcpUpsert = await callMcpTool("upsert_task", {
+      code: created.code,
+      nextAction: "Follow-up right after move_task with note",
+      expectedUpdatedAt: movedTaskPayload.updatedAt,
+    });
+    assert.equal(followUpMcpUpsert.isError, false);
+
+    // POST /api/tasks/:code/notes returns taskUpdatedAt + ETag so immediate PATCH avoids 409
+    const restNoteRes = await app.request(`/api/tasks/${created.code}/notes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: "REST note" }),
+    });
+    assert.equal(restNoteRes.status, 201);
+    const restNoteJson = (await restNoteRes.json()) as {
+      note: { createdAt: string };
+      taskUpdatedAt: string;
+    };
+    assert.equal(restNoteJson.taskUpdatedAt, restNoteJson.note.createdAt);
+    assert.equal(
+      restNoteRes.headers.get("etag"),
+      `W/"${restNoteJson.taskUpdatedAt}"`,
+    );
+    const patchAfterNoteRes = await app.request(`/api/tasks/${created.code}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        nextAction: "Edit immediately after note",
+        expectedUpdatedAt: restNoteJson.taskUpdatedAt,
+      }),
+    });
+    assert.equal(patchAfterNoteRes.status, 200);
+  } finally {
+    env.close();
+  }
+});
+
+test("P2-1: listProjects SQL aggregate accuracy, compact q search against detailMd, and throttled expired session pruning", async () => {
+  const env = await createTestEnv();
+  try {
+    // 1. listProjects SQL GROUP BY counts (empty project, mixed active/archived, all archived)
+    const pEmpty = await env.service.createProject(
+      CreateProjectSchema.parse({ id: "empty", name: "Empty", prefix: "EMP" }),
+    );
+    const pMixed = await env.service.createProject(
+      CreateProjectSchema.parse({ id: "mixed", name: "Mixed", prefix: "MIX" }),
+    );
+    const pAllArchived = await env.service.createProject(
+      CreateProjectSchema.parse({ id: "allarch", name: "AllArchived", prefix: "AAR" }),
+    );
+
+    const tActive = await env.service.createTask(
+      CreateTaskSchema.parse({
+        projectId: pMixed.id,
+        title: "Visible title",
+        detailMd: "Contains unique-secret-needle-xyz inside detailMd",
+      }),
+    );
+    const tArchived1 = await env.service.createTask(
+      CreateTaskSchema.parse({ projectId: pMixed.id, title: "Archived in mixed" }),
+    );
+    const tArchived2 = await env.service.createTask(
+      CreateTaskSchema.parse({ projectId: pAllArchived.id, title: "Archived only" }),
+    );
+    await env.service.archiveTask(tArchived1.code, true);
+    await env.service.archiveTask(tArchived2.code, true);
+
+    const projectList = await env.service.listProjects();
+    const byId = new Map(projectList.map((p) => [p.id, p]));
+    assert.equal(byId.get(pEmpty.id)?.taskCount, 0);
+    assert.equal(byId.get(pEmpty.id)?.activeTaskCount, 0);
+    assert.equal(byId.get(pMixed.id)?.taskCount, 2);
+    assert.equal(byId.get(pMixed.id)?.activeTaskCount, 1);
+    assert.equal(byId.get(pAllArchived.id)?.taskCount, 1);
+    assert.equal(byId.get(pAllArchived.id)?.activeTaskCount, 0);
+
+    // 2. listTasks compact=true without q returns summaries without detailMd
+    const compactNoQ = await env.service.listTasks({}, { compact: true });
+    assert.equal(compactNoQ.tasks.length, 1);
+    assert.equal(compactNoQ.tasks[0].code, tActive.code);
+    assert.equal("detailMd" in compactNoQ.tasks[0], false);
+
+    // 3. listTasks compact=true WITH q still matches detailMd and strips detailMd from result
+    const compactWithQ = await env.service.listTasks(
+      { q: "unique-secret-needle-xyz" },
+      { compact: true },
+    );
+    assert.equal(compactWithQ.tasks.length, 1);
+    assert.equal(compactWithQ.tasks[0].code, tActive.code);
+    assert.equal("detailMd" in compactWithQ.tasks[0], false);
+
+    // 4. getDigest works with SQL summary projection (no detailMd on recommended)
+    const digest = await env.service.getDigest({});
+    assert.equal(digest.total, 1);
+    assert.equal(digest.recommended?.code, tActive.code);
+    assert.equal("detailMd" in (digest.recommended ?? {}), false);
+
+    // 5. Throttled expired session pruning on createSession / login
+    const auth = new AuthService(env.db, { iterations: 10_000 });
+    resetSessionPruneThrottle();
+    await auth.setupInitialUser("admin", "password123");
+
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const futureIso = new Date(Date.now() + 86_400_000).toISOString();
+    await env.db.insert(sessions).values([
+      {
+        id: "expired-1",
+        userId: "admin",
+        tokenHash: "hash-expired-1",
+        expiresAt: pastIso,
+        createdAt: pastIso,
+      },
+      {
+        id: "valid-1",
+        userId: "admin",
+        tokenHash: "hash-valid-1",
+        expiresAt: futureIso,
+        createdAt: pastIso,
+      },
+    ]);
+
+    // Still within throttle window from setupInitialUser -> login does not prune yet
+    await auth.login("admin", "password123");
+    let allSessions = await env.db.select().from(sessions);
+    assert.ok(
+      allSessions.some((s) => s.id === "expired-1"),
+      "Expired session should remain while prune throttle window is active",
+    );
+
+    // Reset throttle -> next login prunes expired sessions while keeping valid ones
+    resetSessionPruneThrottle();
+    await auth.login("admin", "password123");
+    allSessions = await env.db.select().from(sessions);
+    assert.equal(
+      allSessions.some((s) => s.id === "expired-1"),
+      false,
+      "Expired session should be pruned after throttle window",
+    );
+    assert.ok(
+      allSessions.some((s) => s.id === "valid-1"),
+      "Valid non-expired session must not be deleted",
+    );
+  } finally {
+    env.close();
+  }
+});
+
+test("P2-1: Three-way schema alignment between schema.ts, 0000_init.sql, and init.ts", async () => {
+  const migrationClient = createClient({ url: "file::memory:" });
+  const initClient = createClient({ url: "file::memory:" });
+  try {
+    const migrationSql = readFileSync(
+      resolve(process.cwd(), "src/db/migrations/0000_init.sql"),
+      "utf8",
+    );
+    const statements = migrationSql
+      .split(";")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    for (const stmt of statements) {
+      await migrationClient.execute(stmt);
+    }
+
+    const initExec = createLibsqlExecutor(initClient);
+    await ensureSchema(initExec, undefined, initClient);
+
+    const inspectDb = async (client: Client) => {
+      const tableRes = await client.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+      );
+      const tableNames = tableRes.rows.map((r) => String(r.name));
+
+      const columnsByTable: Record<
+        string,
+        Array<{
+          name: string;
+          type: string;
+          notnull: number;
+          dflt_value: string | null;
+          pk: number;
+        }>
+      > = {};
+      for (const tbl of tableNames) {
+        const info = await client.execute(`PRAGMA table_info("${tbl}")`);
+        columnsByTable[tbl] = info.rows.map((r) => ({
+          name: String(r.name),
+          type: String(r.type).toUpperCase(),
+          notnull: Number(r.notnull),
+          dflt_value: r.dflt_value === null ? null : String(r.dflt_value),
+          pk: Number(r.pk),
+        }));
+      }
+
+      const idxRes = await client.execute(
+        "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name NOT LIKE 'sqlite_autoindex_%' ORDER BY name",
+      );
+      const indexes: Array<{
+        name: string;
+        table: string;
+        unique: number;
+        columns: string[];
+      }> = [];
+      for (const r of idxRes.rows) {
+        const idxName = String(r.name);
+        const tblName = String(r.tbl_name);
+        const idxList = await client.execute(`PRAGMA index_list("${tblName}")`);
+        const meta = idxList.rows.find((row) => String(row.name) === idxName);
+        const idxInfo = await client.execute(`PRAGMA index_info("${idxName}")`);
+        indexes.push({
+          name: idxName,
+          table: tblName,
+          unique: Number(meta?.unique ?? 0),
+          columns: idxInfo.rows.map((c) => String(c.name)),
+        });
+      }
+
+      return { tableNames, columnsByTable, indexes };
+    };
+
+    const migrationInfo = await inspectDb(migrationClient);
+    const initInfo = await inspectDb(initClient);
+
+    // 1. 0000_init.sql and init.ts must produce identical tables, columns, and explicit indexes
+    assert.deepEqual(migrationInfo.tableNames, initInfo.tableNames);
+    assert.deepEqual(migrationInfo.columnsByTable, initInfo.columnsByTable);
+    assert.deepEqual(migrationInfo.indexes, initInfo.indexes);
+
+    // 2. Drizzle schema.ts metadata must match tables, column names/nullability/pk, and explicit indexes
+    const drizzleTables = Object.values(schema).map((tbl) => getTableConfig(tbl));
+    const drizzleTableNames = drizzleTables.map((t) => t.name).sort();
+    assert.deepEqual(drizzleTableNames, migrationInfo.tableNames);
+
+    const drizzleIndexes: Array<{
+      name: string;
+      table: string;
+      unique: number;
+      columns: string[];
+    }> = [];
+    for (const tbl of drizzleTables) {
+      const dbCols = migrationInfo.columnsByTable[tbl.name];
+      assert.ok(dbCols, `Missing table ${tbl.name} in SQL migration`);
+      assert.deepEqual(
+        tbl.columns.map((c) => ({
+          name: c.name,
+          notnull: c.notNull || c.primary ? 1 : 0,
+          pk: c.primary ? 1 : 0,
+        })),
+        dbCols.map((c) => ({
+          name: c.name,
+          notnull: c.notnull,
+          pk: c.pk,
+        })),
+        `Column mismatch on table ${tbl.name}`,
+      );
+      for (const idx of tbl.indexes) {
+        drizzleIndexes.push({
+          name: idx.config.name,
+          table: tbl.name,
+          unique: idx.config.unique ? 1 : 0,
+          columns: idx.config.columns.map((col) =>
+            "name" in col ? String(col.name) : "",
+          ),
+        });
+      }
+    }
+    drizzleIndexes.sort((a, b) => a.name.localeCompare(b.name));
+    assert.deepEqual(drizzleIndexes, migrationInfo.indexes);
+  } finally {
+    migrationClient.close();
+    initClient.close();
   }
 });

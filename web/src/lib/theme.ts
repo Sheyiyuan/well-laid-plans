@@ -155,23 +155,24 @@ export function setTheme(theme: ThemeId): void {
   notifyListeners();
 }
 
+function handleThemeStorage(e: StorageEvent) {
+  if (e.key !== THEME_STORAGE_KEY) return;
+  const next: ThemeId = isThemeId(e.newValue) ? e.newValue : "light";
+  applyThemeToDocument(next, true);
+  notifyListeners();
+}
+
 function subscribe(listener: () => void): () => void {
+  const wasEmpty = listeners.size === 0;
   listeners.add(listener);
-  if (typeof window === "undefined") {
-    return () => {
-      listeners.delete(listener);
-    };
+  if (wasEmpty && typeof window !== "undefined") {
+    window.addEventListener("storage", handleThemeStorage);
   }
-  function handleStorage(e: StorageEvent) {
-    if (e.key !== THEME_STORAGE_KEY) return;
-    const next: ThemeId = isThemeId(e.newValue) ? e.newValue : "light";
-    applyThemeToDocument(next, true);
-    notifyListeners();
-  }
-  window.addEventListener("storage", handleStorage);
   return () => {
     listeners.delete(listener);
-    window.removeEventListener("storage", handleStorage);
+    if (listeners.size === 0 && typeof window !== "undefined") {
+      window.removeEventListener("storage", handleThemeStorage);
+    }
   };
 }
 

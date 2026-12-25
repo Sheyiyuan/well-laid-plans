@@ -100,6 +100,31 @@ function parseBoolParam(value: string | undefined): boolean {
   return lower === "true" || lower === "1";
 }
 
+function formatTaskEtag(updatedAt: string): string {
+  return `W/"${updatedAt}"`;
+}
+
+function parseIfMatchHeader(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "*") return undefined;
+  if (!trimmed) {
+    throw new SlateError("Invalid If-Match header", 400);
+  }
+  let value = trimmed;
+  if (/^W\//i.test(value)) {
+    value = value.slice(2).trim();
+  }
+  if (value.length >= 2 && value.startsWith('"') && value.endsWith('"')) {
+    value = value.slice(1, -1);
+  }
+  const clean = value.trim();
+  if (!clean) {
+    throw new SlateError("Invalid If-Match header", 400);
+  }
+  return clean;
+}
+
 function parseStrictEnumCsv<T extends string>(
   paramName: string,
   value: string | undefined,
@@ -411,7 +436,7 @@ export function createApp<E extends object = Record<string, unknown>>(
     "/api/*",
     createStrictCors(resolveRuntime, {
       allowMethods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-      allowHeaders: ["Content-Type", "Authorization"],
+      allowHeaders: ["Content-Type", "Authorization", "If-Match"],
     }),
   );
 
@@ -450,7 +475,11 @@ export function createApp<E extends object = Record<string, unknown>>(
     applySecurityHeaders(c);
     if (err instanceof SlateError) {
       return c.json(
-        { error: err.message },
+        {
+          error: err.message,
+          ...(err.code ? { code: err.code } : {}),
+          ...(err.details ?? {}),
+        },
         err.status as 400 | 401 | 403 | 404 | 409 | 413 | 415 | 429 | 500 | 503,
       );
     }
@@ -725,6 +754,7 @@ export function createApp<E extends object = Record<string, unknown>>(
     if (!found) {
       throw new SlateError(`Task '${c.req.param("code")}' not found`, 404);
     }
+    c.header("ETag", formatTaskEtag(found.task.updatedAt));
     return c.json(found);
   });
 
@@ -736,7 +766,23 @@ export function createApp<E extends object = Record<string, unknown>>(
 
   app.patch("/api/tasks/:code", async (c) => {
     const body = UpdateTaskSchema.parse(await readJsonBody(c));
-    const task = await getService(c).updateTask(c.req.param("code"), body);
+    const ifMatch = parseIfMatchHeader(c.req.header("If-Match"));
+    if (
+      ifMatch !== undefined &&
+      body.expectedUpdatedAt !== undefined &&
+      ifMatch !== body.expectedUpdatedAt
+    ) {
+      throw new SlateError(
+        "If-Match header does not match body.expectedUpdatedAt",
+        400,
+      );
+    }
+    const expectedUpdatedAt = body.expectedUpdatedAt ?? ifMatch;
+    const task = await getService(c).updateTask(c.req.param("code"), {
+      ...body,
+      ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
+    });
+    c.header("ETag", formatTaskEtag(task.updatedAt));
     return c.json({ task });
   });
 
@@ -750,7 +796,8 @@ export function createApp<E extends object = Record<string, unknown>>(
   app.post("/api/tasks/:code/notes", async (c) => {
     const body = CreateNoteSchema.parse(await readJsonBody(c));
     const note = await getService(c).addNote(c.req.param("code"), body.content);
-    return c.json({ note }, 201);
+    c.header("ETag", formatTaskEtag(note.createdAt));
+    return c.json({ note, taskUpdatedAt: note.createdAt }, 201);
   });
 
   app.delete("/api/tasks/:code/notes/:noteId", async (c) => {

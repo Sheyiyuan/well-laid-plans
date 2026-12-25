@@ -13,6 +13,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
+import { useI18n, type MessageKey } from "@/lib/i18n";
 import type { ViewMode } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
@@ -28,11 +29,11 @@ interface TopBarProps {
 
 const VIEW_TABS: Array<{
   id: ViewMode;
-  label: string;
+  labelKey: MessageKey;
   icon: typeof Table2;
 }> = [
-  { id: "matrix", label: "概览", icon: Grid2x2 },
-  { id: "table", label: "数据表", icon: Table2 },
+  { id: "matrix", labelKey: "topBar.viewMatrix", icon: Grid2x2 },
+  { id: "table", labelKey: "topBar.viewTable", icon: Table2 },
 ];
 
 export function TopBar({
@@ -44,6 +45,8 @@ export function TopBar({
   searchInputRef,
   onOpenCreateTask,
 }: TopBarProps) {
+  const { t } = useI18n();
+
   return (
     <header className="sticky top-0 z-30 h-12 shrink-0 border-b border-line bg-surface/90 backdrop-blur-md">
       <div className="flex h-full items-center justify-between gap-2 px-3 sm:px-5">
@@ -54,24 +57,26 @@ export function TopBar({
               <button
                 type="button"
                 onClick={onToggleSidebar}
-                aria-label="切换侧栏"
+                aria-label={t("topBar.toggleSidebar")}
                 className="inline-flex h-7.5 w-7.5 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
               >
                 <PanelLeft className="h-4 w-4" />
               </button>
             </TooltipTrigger>
-            <TooltipContent>切换侧栏</TooltipContent>
+            <TooltipContent>{t("topBar.toggleSidebar")}</TooltipContent>
           </Tooltip>
 
           <div className="inline-flex items-center rounded-md bg-surface-secondary p-0.5">
-            {VIEW_TABS.map(({ id, label, icon: Icon }) => {
+            {VIEW_TABS.map(({ id, labelKey, icon: Icon }) => {
               const active = viewMode === id;
+              const label = t(labelKey);
               return (
                 <Tooltip key={id}>
                   <TooltipTrigger asChild>
                     <button
                       type="button"
                       onClick={() => onChangeViewMode(id)}
+                      aria-pressed={active}
                       className={cn(
                         "inline-flex h-6.5 items-center justify-center gap-1.5 rounded-[5px] px-2 sm:px-2.5 text-[12px] font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap",
                         active
@@ -99,7 +104,18 @@ export function TopBar({
               type="text"
               value={searchQuery}
               onChange={(e) => onSearchChange(e.target.value)}
-              placeholder="搜索"
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  if (searchQuery) {
+                    onSearchChange("");
+                  } else {
+                    e.currentTarget.blur();
+                  }
+                }
+              }}
+              placeholder={t("topBar.searchPlaceholder")}
+              aria-label={t("topBar.searchPlaceholder")}
               aria-keyshortcuts="/"
               className="h-7.5 w-full rounded-md border border-transparent bg-surface-secondary pl-8 pr-6 text-[12.5px] font-medium text-fg placeholder:font-normal placeholder:text-fg-subtle transition-colors duration-150 focus:border-line-strong focus:bg-surface focus:outline-none"
             />
@@ -107,6 +123,7 @@ export function TopBar({
               <button
                 type="button"
                 onClick={() => onSearchChange("")}
+                aria-label={t("topBar.clearSearch")}
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-fg-muted hover:text-fg cursor-pointer"
               >
                 <X className="h-3 w-3" />
@@ -116,10 +133,11 @@ export function TopBar({
 
           <Button
             onClick={onOpenCreateTask}
+            aria-label={t("topBar.newTask")}
             className="h-7.5 rounded-md px-2 sm:px-3 text-[12.5px] font-medium shrink-0"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">新建</span>
+            <span className="hidden sm:inline">{t("topBar.newTask")}</span>
           </Button>
         </div>
       </div>

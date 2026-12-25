@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -10,6 +11,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { getErrorMessage, isUnauthorizedError } from "@/lib/api";
 import { PROJECT_COLORS } from "@/lib/constants";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 
 interface CreateProjectDialogProps {
@@ -27,6 +29,7 @@ export function CreateProjectDialog({
   onOpenChange,
   onCreate,
 }: CreateProjectDialogProps) {
+  const { t } = useI18n();
   const [name, setName] = useState("");
   const [prefix, setPrefix] = useState("");
   const [color, setColor] = useState(PROJECT_COLORS[0]);
@@ -58,7 +61,7 @@ export function CreateProjectDialog({
       onOpenChange(false);
     } catch (err) {
       if (!isUnauthorizedError(err)) {
-        setError(getErrorMessage(err, "创建项目失败"));
+        setError(getErrorMessage(err, t("createProject.createError")));
       }
     } finally {
       setSubmitting(false);
@@ -69,7 +72,10 @@ export function CreateProjectDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-[380px]">
         <DialogHeader>
-          <DialogTitle>新建项目</DialogTitle>
+          <DialogTitle>{t("createProject.title")}</DialogTitle>
+          <DialogDescription className="sr-only">
+            {t("createProject.title")}
+          </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-3.5">
@@ -80,7 +86,7 @@ export function CreateProjectDialog({
                 setName(e.target.value);
                 if (error) setError("");
               }}
-              placeholder="项目名称"
+              placeholder={t("createProject.namePlaceholder")}
               autoFocus
               className="col-span-2"
             />
@@ -90,7 +96,7 @@ export function CreateProjectDialog({
                 setPrefix(e.target.value);
                 if (error) setError("");
               }}
-              placeholder="前缀（可选）"
+              placeholder={t("createProject.prefixPlaceholder")}
               maxLength={6}
               className="font-mono uppercase"
             />
@@ -103,6 +109,7 @@ export function CreateProjectDialog({
                 type="button"
                 onClick={() => setColor(hex)}
                 aria-label={hex}
+                aria-pressed={color === hex}
                 className={cn(
                   "h-6 w-6 rounded-full transition-transform duration-150 cursor-pointer",
                   color === hex
@@ -124,10 +131,10 @@ export function CreateProjectDialog({
               variant="ghost"
               onClick={() => onOpenChange(false)}
             >
-              取消
+              {t("common.cancel")}
             </Button>
             <Button type="submit" disabled={!name.trim() || submitting}>
-              创建
+              {t("common.create")}
             </Button>
           </DialogFooter>
         </form>

@@ -310,11 +310,13 @@ var registry = []CommandSchema{
 			{Name: "next", Flag: "--next", Type: "string", Required: false, Description: "Updated nextAction"},
 			{Name: "detail", Flag: "--detail", Type: "string", Required: false, Description: "Replace detailMd; pass '-' to read from stdin"},
 			{Name: "sort-order", Flag: "--sort-order", Type: "integer", Required: false, Description: "Updated sortOrder integer"},
+			{Name: "expected-updated-at", Flag: "--expected-updated-at", Type: "string", Required: false, Description: "Optional optimistic concurrency guard (task.updatedAt); fails with conflict if modified concurrently"},
 		},
 		Examples: []string{
 			"wlp task edit T-001 --priority P0 --urgency urgent",
 			"wlp task edit T-001 --depends \"\" --bucket ready",
 			"wlp task edit T-001 --detail - < updated.md",
+			"wlp task edit T-001 --next \"Verify fix\" --expected-updated-at 2026-01-01T00:00:00.000Z",
 		},
 	},
 	{
@@ -329,6 +331,7 @@ var registry = []CommandSchema{
 			{Name: "bucket", Flag: "--bucket", Type: "string", Required: true, Enum: Buckets, Description: "Target workflow bucket"},
 			{Name: "next", Flag: "--next", Type: "string", Required: false, Description: "Updated nextAction"},
 			{Name: "note", Flag: "--note", Type: "string", Required: false, Description: "Progress note to append after moving (pass '-' for stdin)"},
+			{Name: "expected-updated-at", Flag: "--expected-updated-at", Type: "string", Required: false, Description: "Optional optimistic concurrency guard (task.updatedAt); fails with conflict if modified concurrently"},
 		},
 		Examples: []string{
 			"wlp task move T-001 --bucket in_progress --next \"Implement retry middleware\"",

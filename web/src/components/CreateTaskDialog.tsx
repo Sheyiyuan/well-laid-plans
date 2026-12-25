@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -19,15 +20,19 @@ import {
 import { Textarea } from "@/components/ui/textarea";
 import { getErrorMessage, isUnauthorizedError } from "@/lib/api";
 import {
-  BUCKET_META,
   BUCKETS,
   PRIORITIES,
   PRIORITY_META,
-  TASK_TYPE_META,
   TASK_TYPES,
   URGENCIES,
   URGENCY_META,
 } from "@/lib/constants";
+import {
+  getBucketLabel,
+  getTaskTypeLabel,
+  getUrgencyLabel,
+  useI18n,
+} from "@/lib/i18n";
 import type {
   Bucket,
   CreateTaskInput,
@@ -53,6 +58,7 @@ export function CreateTaskDialog({
   defaultProjectId,
   onCreate,
 }: CreateTaskDialogProps) {
+  const { locale, t } = useI18n();
   const [projectId, setProjectId] = useState("");
   const [title, setTitle] = useState("");
   const [type, setType] = useState<TaskType>("feature");
@@ -111,7 +117,7 @@ export function CreateTaskDialog({
       onOpenChange(false);
     } catch (err) {
       if (!isUnauthorizedError(err)) {
-        setError(getErrorMessage(err, "创建需求失败"));
+        setError(getErrorMessage(err, t("createTask.createError")));
       }
     } finally {
       setSubmitting(false);
@@ -122,21 +128,24 @@ export function CreateTaskDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="max-w-[520px]">
         <DialogHeader>
-          <DialogTitle>新建需求</DialogTitle>
+          <DialogTitle>{t("createTask.title")}</DialogTitle>
+          <DialogDescription className="sr-only">
+            {t("createTask.title")}
+          </DialogDescription>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-3">
           <Input
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="标题"
+            placeholder={t("createTask.titlePlaceholder")}
             autoFocus
             className="h-9 text-[14px] font-medium"
           />
 
           {projects.length === 0 && (
             <div className="rounded-md border border-line-strong bg-surface-secondary px-3 py-2 text-[12px] text-fg-secondary">
-              当前还没有项目，请先在左侧边栏新建一个项目后再创建需求。
+              {t("createTask.noProjectsHint")}
             </div>
           )}
 
@@ -147,7 +156,13 @@ export function CreateTaskDialog({
               disabled={projects.length === 0}
             >
               <SelectTrigger>
-                <SelectValue placeholder={projects.length === 0 ? "暂无项目" : "项目"} />
+                <SelectValue
+                  placeholder={
+                    projects.length === 0
+                      ? t("createTask.noProjects")
+                      : t("createTask.projectPlaceholder")
+                  }
+                />
               </SelectTrigger>
               <SelectContent>
                 {projects.map((p) => (
@@ -169,11 +184,11 @@ export function CreateTaskDialog({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                {TASK_TYPES.map((t) => (
-                  <SelectItem key={t} value={t}>
+                {TASK_TYPES.map((item) => (
+                  <SelectItem key={item} value={item}>
                     <span className="inline-flex items-center gap-2">
-                      <TaskTypeIcon type={t} className="h-3.5 w-3.5" />
-                      {TASK_TYPE_META[t].label}
+                      <TaskTypeIcon type={item} className="h-3.5 w-3.5" />
+                      {getTaskTypeLabel(item, locale)}
                     </span>
                   </SelectItem>
                 ))}
@@ -192,7 +207,7 @@ export function CreateTaskDialog({
                   <SelectItem key={b} value={b}>
                     <span className="inline-flex items-center gap-2">
                       <StatusGlyph bucket={b} size={9} />
-                      {BUCKET_META[b].label}
+                      {getBucketLabel(b, locale)}
                     </span>
                   </SelectItem>
                 ))}
@@ -240,7 +255,7 @@ export function CreateTaskDialog({
                           URGENCY_META[u].dot
                         )}
                       />
-                      {URGENCY_META[u].label}
+                      {getUrgencyLabel(u, locale)}
                     </span>
                   </SelectItem>
                 ))}
@@ -250,7 +265,7 @@ export function CreateTaskDialog({
             <Input
               value={epic}
               onChange={(e) => setEpic(e.target.value)}
-              placeholder="系列"
+              placeholder={t("createTask.epicPlaceholder")}
             />
           </div>
 
@@ -258,19 +273,19 @@ export function CreateTaskDialog({
             <Input
               value={tagsRaw}
               onChange={(e) => setTagsRaw(e.target.value)}
-              placeholder="标签（空格或逗号分隔）"
+              placeholder={t("createTask.tagsPlaceholder")}
             />
             <Input
               value={nextAction}
               onChange={(e) => setNextAction(e.target.value)}
-              placeholder="下一步"
+              placeholder={t("createTask.nextActionPlaceholder")}
             />
           </div>
 
           <Textarea
             value={detailMd}
             onChange={(e) => setDetailMd(e.target.value)}
-            placeholder="详情（Markdown）"
+            placeholder={t("createTask.detailPlaceholder")}
             className="min-h-[88px]"
           />
 
@@ -284,13 +299,13 @@ export function CreateTaskDialog({
               variant="ghost"
               onClick={() => onOpenChange(false)}
             >
-              取消
+              {t("common.cancel")}
             </Button>
             <Button
               type="submit"
               disabled={!title.trim() || !projectId || submitting}
             >
-              创建
+              {t("common.create")}
             </Button>
           </DialogFooter>
         </form>

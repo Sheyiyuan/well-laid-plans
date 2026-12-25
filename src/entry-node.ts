@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { serve } from "@hono/node-server";
 import { serveStatic } from "@hono/node-server/serve-static";
@@ -97,14 +97,21 @@ const app = createApp(() => ({
 const webDistDir = path.resolve("dist/web");
 const indexHtmlPath = path.join(webDistDir, "index.html");
 let cachedIndexHtml: string | null = null;
+let cachedIndexHtmlMtimeMs = -1;
 
 function getIndexHtml(): string | null {
-  if (cachedIndexHtml !== null) return cachedIndexHtml;
-  if (existsSync(indexHtmlPath)) {
-    cachedIndexHtml = readFileSync(indexHtmlPath, "utf-8");
+  if (!existsSync(indexHtmlPath)) {
+    cachedIndexHtml = null;
+    cachedIndexHtmlMtimeMs = -1;
+    return null;
+  }
+  const mtimeMs = statSync(indexHtmlPath).mtimeMs;
+  if (cachedIndexHtml !== null && cachedIndexHtmlMtimeMs === mtimeMs) {
     return cachedIndexHtml;
   }
-  return null;
+  cachedIndexHtml = readFileSync(indexHtmlPath, "utf-8");
+  cachedIndexHtmlMtimeMs = mtimeMs;
+  return cachedIndexHtml;
 }
 
 app.use("/assets/*", async (c, next) => {
@@ -137,7 +144,11 @@ app.use(
 );
 
 app.get("*", (c) => {
-  if (c.req.path.startsWith("/api/") || c.req.path === "/mcp") {
+  if (
+    c.req.path.startsWith("/api/") ||
+    c.req.path === "/mcp" ||
+    c.req.path.startsWith("/assets/")
+  ) {
     return c.json({ error: "Not Found" }, 404);
   }
   return serveIndexHtml(c);

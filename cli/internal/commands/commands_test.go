@@ -17,9 +17,10 @@ type testEnvelope struct {
 	OK    bool            `json:"ok"`
 	Data  json.RawMessage `json:"data"`
 	Error *struct {
-		Type    string `json:"type"`
-		Message string `json:"message"`
-		Hint    string `json:"hint"`
+		Type    string         `json:"type"`
+		Message string         `json:"message"`
+		Hint    string         `json:"hint"`
+		Details map[string]any `json:"details"`
 	} `json:"error"`
 }
 
@@ -200,7 +201,7 @@ func TestTaskMoveWithNoteAndArchive(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/tasks/T-005/notes":
 			_ = json.NewDecoder(r.Body).Decode(&noteBody)
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"note":{"id":"n1","taskCode":"T-005","content":"Shipped","createdAt":"2026-01-02T00:00:00Z"}}`))
+			_, _ = w.Write([]byte(`{"note":{"id":"n1","taskCode":"T-005","content":"Shipped","createdAt":"2026-01-02T00:00:05Z"}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -223,6 +224,17 @@ func TestTaskMoveWithNoteAndArchive(t *testing.T) {
 	}
 	if patchBody["bucket"] != "done" || noteBody["content"] != "Shipped" {
 		t.Fatalf("unexpected payloads: patch=%#v note=%#v", patchBody, noteBody)
+	}
+	var moveData struct {
+		Task struct {
+			UpdatedAt string `json:"updatedAt"`
+		} `json:"task"`
+	}
+	if err := json.Unmarshal(env.Data, &moveData); err != nil {
+		t.Fatalf("unmarshal move data: %v", err)
+	}
+	if moveData.Task.UpdatedAt != "2026-01-02T00:00:05Z" {
+		t.Fatalf("expected task.updatedAt fallback to note.createdAt, got %q raw=%s", moveData.Task.UpdatedAt, raw)
 	}
 
 	code, env, raw = runCLI(t, "", "task", "archive", "T-005", "--url", srv.URL, "--key", "k1")
@@ -801,5 +813,143 @@ func TestAPIParamsCommaValuesAndTaskListOffset(t *testing.T) {
 	}
 	if !strings.Contains(raw, `"total":5`) || !strings.Contains(raw, `"hasMore":true`) {
 		t.Fatalf("expected server total=5 and hasMore=true, got %s", raw)
+	}
+}
+
+func TestOptimisticLockingEditMoveAndConflictMapping(t *testing.T) {
+	isolateConfig(t)
+
+	// 1. Schema documents --expected-updated-at on task.edit and task.move
+	for _, cmd := range []string{"task.edit", "task.move"} {
+		code, env, raw := runCLI(t, "", "schema", cmd)
+		if code != output.ExitOK || !env.OK || !strings.Contains(raw, `"--expected-updated-at"`) {
+			t.Fatalf("expected --expected-updated-at in schema %s, got code=%d raw=%s", cmd, code, raw)
+		}
+	}
+
+	// 2. task edit with ONLY --expected-updated-at (no field flags) fails with ExitUsage
+	code, env, raw := runCLI(t, "",
+		"task", "edit", "T-010",
+		"--expected-updated-at", "2026-01-01T00:00:00.000Z",
+		"--url", "http://127.0.0.1:9999",
+		"--key", "k1",
+	)
+	if code != output.ExitUsage || env.OK {
+		t.Fatalf("expected ExitUsage when no editable fields provided, got code=%d raw=%s", code, raw)
+	}
+
+	// 3. task edit & task move send expectedUpdatedAt and map HTTP 409 / 429 cleanly
+	var calls []string
+	var lastPatchBody map[string]any
+	mode := "ok"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls = append(calls, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPatch {
+			lastPatchBody = nil
+			_ = json.NewDecoder(r.Body).Decode(&lastPatchBody)
+		}
+		switch mode {
+		case "conflict":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{
+				"error": "Task was modified by another client",
+				"code": "CONFLICT_STALE_TASK",
+				"currentTask": {"id":"10","code":"T-010","title":"Latest title","updatedAt":"2026-01-02T00:00:00.000Z"}
+			}`))
+		case "rate_limited":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":"Too many requests"}`))
+		default:
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"note":{"id":"n1","taskCode":"T-010","content":"ok","createdAt":"2026-01-02T00:00:00.001Z"},"taskUpdatedAt":"2026-01-02T00:00:00.001Z"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"task":{"id":"10","code":"T-010","title":"Updated","bucket":"in_progress","priority":"P0","urgency":"urgent","quadrant":"Q1","type":"feature","updatedAt":"2026-01-02T00:00:00.000Z"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	// Matching task edit sends expectedUpdatedAt
+	code, env, raw = runCLI(t, "",
+		"task", "edit", "T-010",
+		"--priority", "P0",
+		"--expected-updated-at", "2026-01-01T00:00:00.000Z",
+		"--url", srv.URL,
+		"--key", "k1",
+	)
+	if code != output.ExitOK || !env.OK {
+		t.Fatalf("task edit with --expected-updated-at failed: code=%d raw=%s", code, raw)
+	}
+	if lastPatchBody["expectedUpdatedAt"] != "2026-01-01T00:00:00.000Z" || lastPatchBody["priority"] != "P0" {
+		t.Fatalf("unexpected edit PATCH payload: %#v", lastPatchBody)
+	}
+
+	// Matching task move sends expectedUpdatedAt and appends note
+	calls = nil
+	code, env, raw = runCLI(t, "",
+		"task", "move", "T-010",
+		"--bucket", "in_progress",
+		"--note", "Started work",
+		"--expected-updated-at", "2026-01-01T00:00:00.000Z",
+		"--url", srv.URL,
+		"--key", "k1",
+	)
+	if code != output.ExitOK || !env.OK {
+		t.Fatalf("task move with --expected-updated-at failed: code=%d raw=%s", code, raw)
+	}
+	if lastPatchBody["expectedUpdatedAt"] != "2026-01-01T00:00:00.000Z" || len(calls) != 2 {
+		t.Fatalf("expected PATCH + POST note with expectedUpdatedAt, calls=%v body=%#v", calls, lastPatchBody)
+	}
+	var movedWithNote struct {
+		Task struct {
+			UpdatedAt string `json:"updatedAt"`
+		} `json:"task"`
+	}
+	if err := json.Unmarshal(env.Data, &movedWithNote); err != nil {
+		t.Fatalf("unmarshal move with note data: %v", err)
+	}
+	if movedWithNote.Task.UpdatedAt != "2026-01-02T00:00:00.001Z" {
+		t.Fatalf("expected post-note task.updatedAt=2026-01-02T00:00:00.001Z, got %q raw=%s", movedWithNote.Task.UpdatedAt, raw)
+	}
+
+	// HTTP 409 on task move maps to type="conflict", preserves code + currentTask, and does NOT call POST /notes
+	mode = "conflict"
+	calls = nil
+	code, env, raw = runCLI(t, "",
+		"task", "move", "T-010",
+		"--bucket", "done",
+		"--note", "Must not be sent on conflict",
+		"--expected-updated-at", "2026-01-01T00:00:00.000Z",
+		"--url", srv.URL,
+		"--key", "k1",
+	)
+	if code != output.ExitAPI || env.OK || env.Error == nil {
+		t.Fatalf("expected ExitAPI on 409, got code=%d raw=%s", code, raw)
+	}
+	if env.Error.Type != "conflict" {
+		t.Fatalf("expected error.type=conflict, got %q raw=%s", env.Error.Type, raw)
+	}
+	if env.Error.Details["code"] != "CONFLICT_STALE_TASK" {
+		t.Fatalf("expected details.code=CONFLICT_STALE_TASK, got %#v", env.Error.Details)
+	}
+	if _, ok := env.Error.Details["currentTask"].(map[string]any); !ok {
+		t.Fatalf("expected details.currentTask map, got %#v", env.Error.Details)
+	}
+	if len(calls) != 1 || calls[0] != "PATCH /api/tasks/T-010" {
+		t.Fatalf("expected note POST to be skipped on 409 conflict, got calls=%v", calls)
+	}
+
+	// HTTP 429 maps to type="rate_limited"
+	mode = "rate_limited"
+	code, env, raw = runCLI(t, "",
+		"task", "edit", "T-010",
+		"--priority", "P1",
+		"--url", srv.URL,
+		"--key", "k1",
+	)
+	if code != output.ExitAPI || env.OK || env.Error == nil || env.Error.Type != "rate_limited" {
+		t.Fatalf("expected rate_limited on 429, got code=%d raw=%s", code, raw)
 	}
 }

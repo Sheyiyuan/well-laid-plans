@@ -238,6 +238,7 @@ export const UpdateTaskSchema = z.object({
     .optional()
     .transform((v) => (v === null ? "" : v)),
   archived: z.boolean().optional(),
+  expectedUpdatedAt: z.string().trim().min(1).optional(),
 });
 export type UpdateTaskInput = z.infer<typeof UpdateTaskSchema>;
 

@@ -41,7 +41,7 @@ export function deriveQuadrant(priority: Priority, urgency: Urgency): Quadrant {
   return "Q4";
 }
 
-export function compareTasks(a: Task, b: Task): number {
+export function compareTasks(a: TaskSummary, b: TaskSummary): number {
   const uDiff = URGENCY_WEIGHT[a.urgency] - URGENCY_WEIGHT[b.urgency];
   if (uDiff !== 0) return uDiff;
 
@@ -55,7 +55,7 @@ export function compareTasks(a: Task, b: Task): number {
   return a.code.localeCompare(b.code);
 }
 
-export function compareArchivedTasks(a: Task, b: Task): number {
+export function compareArchivedTasks(a: TaskSummary, b: TaskSummary): number {
   const aTime = a.archivedAt ?? "";
   const bTime = b.archivedAt ?? "";
   if (aTime > bTime) return -1;
@@ -158,10 +158,10 @@ export function hydrateProject(
   };
 }
 
-export function hydrateTask(
-  row: TaskRow,
+export function hydrateTaskSummary(
+  row: Omit<TaskRow, "detailMd">,
   stateByCode: ReadonlyMap<string, TaskDepState>,
-): Task {
+): TaskSummary {
   const bucket = asBucket(row.bucket);
   const priority = asPriority(row.priority);
   const urgency = asUrgency(row.urgency);
@@ -188,7 +188,6 @@ export function hydrateTask(
     cancelledDeps,
     externalRefs,
     nextAction: row.nextAction,
-    detailMd: row.detailMd,
     isBlocked,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -197,8 +196,18 @@ export function hydrateTask(
   };
 }
 
-export function toTaskSummary(task: Task): TaskSummary {
-  const { detailMd: _ignored, ...summary } = task;
+export function hydrateTask(
+  row: TaskRow,
+  stateByCode: ReadonlyMap<string, TaskDepState>,
+): Task {
+  return {
+    ...hydrateTaskSummary(row, stateByCode),
+    detailMd: row.detailMd,
+  };
+}
+
+export function toTaskSummary(task: Task | TaskSummary): TaskSummary {
+  const { detailMd: _ignored, ...summary } = task as Task;
   return summary;
 }
 
@@ -222,7 +231,10 @@ export function hydrateView(row: SavedViewRow): SavedView {
   };
 }
 
-export function filterTasks(tasks: readonly Task[], filter: TaskFilter): Task[] {
+export function filterTasks<T extends TaskSummary>(
+  tasks: readonly T[],
+  filter: TaskFilter,
+): T[] {
   const qLower = filter.q?.trim().toLowerCase() ?? "";
   const archivedMode = filter.archived ?? "exclude";
   return tasks.filter((task) => {
@@ -274,11 +286,12 @@ export function filterTasks(tasks: readonly Task[], filter: TaskFilter): Task[] 
       }
     }
     if (qLower) {
+      const detailMd = "detailMd" in task ? (task as unknown as Task).detailMd : "";
       const haystack = [
         task.code,
         task.title,
         task.nextAction,
-        task.detailMd,
+        detailMd,
         task.epic ?? "",
         ...task.tags,
       ]
@@ -292,7 +305,7 @@ export function filterTasks(tasks: readonly Task[], filter: TaskFilter): Task[] 
   });
 }
 
-export function computeTags(tasks: readonly Task[]): string[] {
+export function computeTags(tasks: readonly TaskSummary[]): string[] {
   const set = new Set<string>();
   for (const task of tasks) {
     for (const tag of task.tags) {
@@ -302,7 +315,7 @@ export function computeTags(tasks: readonly Task[]): string[] {
   return Array.from(set).sort((a, b) => a.localeCompare(b));
 }
 
-export function computeEpics(tasks: readonly Task[]): EpicSummary[] {
+export function computeEpics(tasks: readonly TaskSummary[]): EpicSummary[] {
   const byName = new Map<string, { total: number; done: number; active: number }>();
   for (const task of tasks) {
     if (!task.epic) continue;
@@ -327,7 +340,7 @@ export function computeEpics(tasks: readonly Task[]): EpicSummary[] {
 }
 
 export function computeDigest(
-  tasks: readonly Task[],
+  tasks: readonly TaskSummary[],
   updatedAt: string = new Date().toISOString(),
 ): Digest {
   const counts: Record<Bucket, number> = {
@@ -345,7 +358,7 @@ export function computeDigest(
   };
 
   let blockedCount = 0;
-  const readyUnblocked: Task[] = [];
+  const readyUnblocked: TaskSummary[] = [];
 
   for (const task of tasks) {
     counts[task.bucket] += 1;

@@ -6,7 +6,7 @@
 
 <p align="center">
   轻量、开源、AI 友好的自部署个人需求与排期面板。<br />
-  一套 SQLite 代码同时适配 <strong>Docker (VPS)</strong> 与 <strong>Cloudflare Workers + D1</strong>，原生内置 <strong>Streamable HTTP MCP</strong> 与零依赖 Go CLI（<code>wlp</code>）。
+  一套 SQLite 代码同时适配 <strong>Docker (VPS)</strong> 与 <strong>Cloudflare Workers + D1</strong>，原生内置 <strong>Streamable HTTP MCP</strong>、零依赖 Go CLI（<code>wlp</code>）、四套主题与中英双语界面。
 </p>
 
 <br />
@@ -24,7 +24,7 @@
   <img src="assets/screenshots/table-detail.png" alt="数据表与右侧任务详情抽屉" width="100%" />
 </p>
 <p align="center">
-  <strong>数据表与详情抽屉</strong> — 平面列表与结构化抽屉联动，集中呈现前置依赖、外链、Markdown 说明与进展动态。
+  <strong>数据表与详情抽屉</strong> — 平面列表支持列排序与 URL 深链，结构化抽屉支持切换所属项目、前置依赖、外链、Markdown 说明、进展动态与并发编辑冲突检测。
 </p>
 
 <br />
@@ -33,7 +33,7 @@
   <img src="assets/screenshots/mobile-overview.png" alt="移动端响应式四象限、侧栏抽屉与任务详情" width="100%" />
 </p>
 <p align="center">
-  <strong>跨设备响应式</strong> — 桌面与手机共享同一份数据，窄屏完整保留四象限交互、抽屉导航与详情编辑体验。
+  <strong>跨设备响应式与多主题双语</strong> — 桌面与手机共享同一份数据，内置 <code>Pure Light</code> / <code>Parchment</code> / <code>Tokyo Night</code> / <code>One Dark Pro</code> 四套主题与中英双语（首次访问自动跟随浏览器语言，可在设置中随时切换）。
 </p>
 
 ---
@@ -54,7 +54,7 @@ docker compose up -d --build
 | `DATABASE_URL` | SQLite 文件路径 | `file:/data/well-laid-plans.db` |
 | `WLP_USERNAME` / `WLP_PASSWORD` | 首次启动预置管理员账号（留空则由首次访问网页初始化） | 空 |
 | `WLP_PASSWORD_PEPPER` | 服务端密码椒（公网部署建议设置） | 空 |
-| `WLP_TRUST_PROXY` | 位于 HTTPS 反向代理后设为 `1`，确保 Cookie `Secure` 生效 | `0` |
+| `WLP_TRUST_PROXY` | 位于 HTTPS 反向代理后设为 `1`，确保 Cookie `Secure` 与同源 CSRF 校验生效 | `0` |
 | `WLP_ALLOWED_ORIGINS` | 跨域携凭据 Origin 白名单（逗号分隔，同源部署留空） | 空 |
 | `WLP_SEED_DEMO` | 设为 `0` 时首次启动不注入演示数据 | `1` |
 | `WLP_AUTH_DISABLED` | 设为 `1` 关闭鉴权（仅限可信纯本机环境） | `0` |
@@ -103,11 +103,11 @@ pnpm dev
 }
 ```
 
-内置 9 个渐进式工具：`list_projects`、`create_project`、`get_digest`、`query_tasks`、`get_task`、`upsert_task`、`move_task`、`append_note`、`archive_task`。
+内置 9 个渐进式工具：`list_projects`、`create_project`、`get_digest`、`query_tasks`、`get_task`、`upsert_task`、`move_task`、`append_note`、`archive_task`（支持 MCP 2025-03-26 工具 `annotations`、紧凑 JSON 输出与可选 `expectedUpdatedAt` 乐观锁防并发覆盖）。
 
 ### Go CLI（`wlp`）与 Agent Skill
 
-`cli/` 基于纯 Go 标准库构建，零第三方依赖，支持多实例管理、`--dry-run`、结构自省与非 TTY 自动 JSON 输出：
+`cli/` 基于纯 Go 标准库构建，零第三方依赖，支持多实例管理、服务端分页、乐观锁（`--expected-updated-at`）、`--dry-run`、结构自省与非 TTY 自动 JSON 输出：
 
 ```bash
 cd cli && make build          # 编译本机单二进制（交叉编译执行 ./build.sh）

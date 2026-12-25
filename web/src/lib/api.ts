@@ -1,3 +1,4 @@
+import { t } from "./i18n";
 import type {
   ApiKeyItem,
   AppSettings,
@@ -7,13 +8,10 @@ import type {
   ExternalRef,
   FilterState,
   Project,
-  SavedView,
-  SavedViewPayload,
   Task,
   TaskNote,
   TasksResponse,
   UpdateTaskInput,
-  ViewMode,
 } from "./types";
 
 type UnauthorizedListener = () => void;
@@ -25,9 +23,19 @@ export function setUnauthorizedListener(listener: UnauthorizedListener | null) {
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  details?: Record<string, unknown>;
+
+  constructor(
+    status: number,
+    message: string,
+    opts?: { code?: string; details?: Record<string, unknown> }
+  ) {
     super(message);
+    this.name = "ApiError";
     this.status = status;
+    this.code = opts?.code;
+    this.details = opts?.details;
   }
 }
 
@@ -39,7 +47,14 @@ export function isUnauthorizedError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 401;
 }
 
-export function getErrorMessage(err: unknown, fallback = "操作失败"): string {
+export function isConflictError(err: unknown): err is ApiError {
+  return err instanceof ApiError && err.status === 409;
+}
+
+export function getErrorMessage(
+  err: unknown,
+  fallback = t("common.operationFailed")
+): string {
   if (err instanceof ApiError && err.message) {
     return err.message;
   }
@@ -49,56 +64,27 @@ export function getErrorMessage(err: unknown, fallback = "操作失败"): string
   return fallback;
 }
 
-async function request<T>(
-  path: string,
-  init?: RequestInit & { skipUnauthorized?: boolean }
-): Promise<T> {
-  const { skipUnauthorized, ...fetchInit } = init ?? {};
-  const headers = new Headers(fetchInit.headers);
-  if (!headers.has("Content-Type") && fetchInit.body !== undefined) {
-    headers.set("Content-Type", "application/json");
+interface ZodIssueLike {
+  path?: Array<string | number>;
+  message?: string;
+}
+
+function formatZodIssues(issues: unknown): string | null {
+  if (!Array.isArray(issues) || issues.length === 0) return null;
+  const parts: string[] = [];
+  for (const raw of issues.slice(0, 3)) {
+    if (!raw || typeof raw !== "object") continue;
+    const issue = raw as ZodIssueLike;
+    const msg = typeof issue.message === "string" ? issue.message.trim() : "";
+    if (!msg) continue;
+    const path = Array.isArray(issue.path)
+      ? issue.path
+          .filter((seg) => seg !== undefined && seg !== null && seg !== "")
+          .join(".")
+      : "";
+    parts.push(path ? `${path}: ${msg}` : msg);
   }
-
-  const res = await fetch(path, {
-    ...fetchInit,
-    credentials: "same-origin",
-    headers,
-  });
-
-  if (res.status === 401) {
-    let msg = "Unauthorized";
-    try {
-      const data = (await res.json()) as { error?: string; message?: string };
-      if (data.error || data.message) {
-        msg = data.error ?? data.message ?? msg;
-      }
-    } catch {
-      // ignore non-JSON
-    }
-    if (!skipUnauthorized) {
-      unauthorizedListener?.();
-    }
-    throw new ApiError(401, msg);
-  }
-
-  if (!res.ok) {
-    let msg = `HTTP ${res.status}`;
-    try {
-      const data = (await res.json()) as { error?: string; message?: string };
-      if (data.error || data.message) {
-        msg = data.error ?? data.message ?? msg;
-      }
-    } catch {
-      // ignore non-JSON error
-    }
-    throw new ApiError(res.status, msg);
-  }
-
-  if (res.status === 204) {
-    return {} as T;
-  }
-
-  return (await res.json()) as T;
+  return parts.length > 0 ? parts.join("; ") : null;
 }
 
 function normalizeExternalRefs(refs: unknown): ExternalRef[] {
@@ -137,6 +123,107 @@ function normalizeTask(raw: Task): Task {
     archivedAt: raw.archivedAt ?? null,
     externalRefs: normalizeExternalRefs(raw.externalRefs),
   };
+}
+
+function parseErrorPayload(
+  raw: unknown,
+  defaultMessage: string
+): {
+  message: string;
+  code?: string;
+  details?: Record<string, unknown>;
+} {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { message: defaultMessage };
+  }
+  const data = raw as Record<string, unknown>;
+  const code = typeof data.code === "string" ? data.code : undefined;
+
+  const issuesSummary = formatZodIssues(data.issues);
+  const rawMessage =
+    typeof data.error === "string" && data.error.trim()
+      ? data.error.trim()
+      : typeof data.message === "string" && data.message.trim()
+        ? data.message.trim()
+        : defaultMessage;
+
+  const message = issuesSummary ?? rawMessage;
+
+  const details: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(data)) {
+    if (k === "error" || k === "message" || k === "code") continue;
+    if (k === "currentTask" && v && typeof v === "object") {
+      details.currentTask = normalizeTask(v as Task);
+    } else {
+      details[k] = v;
+    }
+  }
+
+  return {
+    message,
+    code,
+    details: Object.keys(details).length > 0 ? details : undefined,
+  };
+}
+
+async function request<T>(
+  path: string,
+  init?: RequestInit & { skipUnauthorized?: boolean }
+): Promise<T> {
+  const { skipUnauthorized, ...fetchInit } = init ?? {};
+  const headers = new Headers(fetchInit.headers);
+  if (!headers.has("Content-Type") && fetchInit.body !== undefined) {
+    headers.set("Content-Type", "application/json");
+  }
+
+  const res = await fetch(path, {
+    ...fetchInit,
+    credentials: "same-origin",
+    headers,
+  });
+
+  if (res.status === 401) {
+    let parsed: {
+      message: string;
+      code?: string;
+      details?: Record<string, unknown>;
+    } = { message: "Unauthorized" };
+    try {
+      parsed = parseErrorPayload(await res.json(), "Unauthorized");
+    } catch {
+      // ignore non-JSON
+    }
+    if (!skipUnauthorized) {
+      unauthorizedListener?.();
+    }
+    throw new ApiError(401, parsed.message, {
+      code: parsed.code,
+      details: parsed.details,
+    });
+  }
+
+  if (!res.ok) {
+    let parsed: {
+      message: string;
+      code?: string;
+      details?: Record<string, unknown>;
+    } = { message: `HTTP ${res.status}` };
+    try {
+      parsed = parseErrorPayload(await res.json(), `HTTP ${res.status}`);
+    } catch {
+      // ignore non-JSON error
+    }
+    throw new ApiError(res.status, parsed.message, {
+      code: parsed.code,
+      details: parsed.details,
+    });
+  }
+
+  if (res.status === 204) {
+    return {} as T;
+  }
+
+  return (await res.json()) as T;
 }
 
 function buildQueryParams(
@@ -190,7 +277,12 @@ export const api = {
 
   async getTasks(
     filters: Partial<FilterState>,
-    opts?: { compact?: boolean; limit?: number; offset?: number; signal?: AbortSignal }
+    opts?: {
+      compact?: boolean;
+      limit?: number;
+      offset?: number;
+      signal?: AbortSignal;
+    }
   ): Promise<TasksResponse> {
     const compact = opts?.compact ?? true;
     const qs = buildQueryParams(filters, {
@@ -262,15 +354,21 @@ export const api = {
     });
   },
 
-  async addTaskNote(code: string, content: string): Promise<TaskNote> {
-    const res = await request<{ note: TaskNote }>(
+  async addTaskNote(
+    code: string,
+    content: string
+  ): Promise<{ note: TaskNote; taskUpdatedAt: string }> {
+    const res = await request<{ note: TaskNote; taskUpdatedAt?: string }>(
       `/api/tasks/${encodeURIComponent(code)}/notes`,
       {
         method: "POST",
         body: JSON.stringify({ content }),
       }
     );
-    return res.note;
+    return {
+      note: res.note,
+      taskUpdatedAt: res.taskUpdatedAt ?? res.note.createdAt,
+    };
   },
 
   async deleteTaskNote(code: string, noteId: string): Promise<void> {
@@ -294,35 +392,6 @@ export const api = {
         ? normalizeTask(res.digest.recommended)
         : null,
     };
-  },
-
-  async getViews(): Promise<SavedView[]> {
-    const res = await request<{ views: SavedView[] }>("/api/views");
-    return res.views ?? [];
-  },
-
-  async createView(input: {
-    name: string;
-    viewMode: ViewMode;
-    filters: SavedViewPayload;
-  }): Promise<SavedView> {
-    const res = await request<{ view: SavedView }>("/api/views", {
-      method: "POST",
-      body: JSON.stringify({
-        name: input.name,
-        viewMode: input.viewMode,
-        layout: input.viewMode,
-        filters: input.filters,
-        filter: input.filters,
-      }),
-    });
-    return res.view;
-  },
-
-  async deleteView(id: string): Promise<void> {
-    await request<{ ok: boolean }>(`/api/views/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
   },
 
   async getAuthStatus(): Promise<AuthStatus> {

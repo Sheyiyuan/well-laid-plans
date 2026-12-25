@@ -87,10 +87,11 @@ When a task is blocked, set `--bucket watch` and record concrete blockers in `--
 - **Cancelling work**: Archiving an incomplete task (`bucket != done`) represents **cancelled** work. Use `wlp task restore <code>` to bring it back.
 - **No permanent delete**: Permanent deletion is intentionally forbidden in `wlp` (including `wlp api DELETE`). Only a human can permanently delete items in the web UI.
 
-### Editing Tasks (`wlp task edit`)
+### Editing Tasks & Optimistic Concurrency (`wlp task edit` / `wlp task move`)
 
 - `wlp task edit <code>` sends only the flags you explicitly pass.
 - **Important — list flags replace rather than append**: Passing `--tags`, `--depends`, or `--ref` **replaces the entire list** on the task (passing `""` clears it). If you want to add or remove a single tag, dependency, or reference without losing existing ones, run `wlp task get <code>` first and pass the full desired list.
+- **Optimistic concurrency (`--expected-updated-at <iso>`)**: Both `wlp task edit` and `wlp task move` accept an optional `--expected-updated-at` timestamp (the `updatedAt` value obtained from `wlp task get`, `wlp task list`, or the previous mutation response — `task move --note` and `task note` also advance and return the latest `updatedAt` / `taskUpdatedAt`). When supplied, the server rejects stale concurrent writes with HTTP `409` (`error.type == "conflict"`, `error.details.code == "CONFLICT_STALE_TASK"`, and `error.details.currentTask` containing the latest server state; for `task move`, no note is appended on conflict). On a `conflict` error, re-read via `wlp task get <code>`, merge your changes with the latest state, and retry with the updated `updatedAt`.
 
 ### Progress Notes vs. Detail Markdown
 

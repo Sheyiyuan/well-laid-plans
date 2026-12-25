@@ -121,7 +121,8 @@ type TaskResponse struct {
 }
 
 type NoteResponse struct {
-	Note TaskNote `json:"note"`
+	Note          TaskNote `json:"note"`
+	TaskUpdatedAt string   `json:"taskUpdatedAt,omitempty"`
 }
 
 // DryRunRequest describes an HTTP request previewed under --dry-run.
@@ -256,23 +257,29 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg, issues := extractServerErrorWithIssues(respBytes, http.StatusText(resp.StatusCode))
+		msg, extra := extractServerErrorDetails(respBytes, http.StatusText(resp.StatusCode))
 		errType := "api_error"
+		hint := ""
 		switch {
 		case resp.StatusCode == http.StatusNotFound:
 			errType = "not_found"
 		case resp.StatusCode == http.StatusBadRequest:
 			errType = "validation_error"
+		case resp.StatusCode == http.StatusConflict:
+			errType = "conflict"
+			if extra != nil && extra["code"] == "CONFLICT_STALE_TASK" {
+				hint = "Re-read the latest task state with 'wlp task get <code>' and retry with the updated --expected-updated-at."
+			}
+		case resp.StatusCode == http.StatusTooManyRequests:
+			errType = "rate_limited"
 		case resp.StatusCode >= 500:
 			errType = "server_error"
 		}
-		var details any
-		if len(issues) > 0 {
-			details = map[string]any{"status": resp.StatusCode, "issues": issues}
-		} else {
-			details = map[string]any{"status": resp.StatusCode}
+		details := map[string]any{"status": resp.StatusCode}
+		for k, v := range extra {
+			details[k] = v
 		}
-		return output.APIError(errType, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg), "", details)
+		return output.APIError(errType, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg), hint, details)
 	}
 
 	if out == nil || len(bytes.TrimSpace(respBytes)) == 0 {
@@ -291,17 +298,19 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 }
 
 func extractServerError(body []byte, fallback string) string {
-	msg, _ := extractServerErrorWithIssues(body, fallback)
+	msg, _ := extractServerErrorDetails(body, fallback)
 	return msg
 }
 
-func extractServerErrorWithIssues(body []byte, fallback string) (string, []any) {
-	var parsed struct {
-		Error  string `json:"error"`
-		Issues []any  `json:"issues"`
-	}
-	if err := json.Unmarshal(body, &parsed); err == nil && strings.TrimSpace(parsed.Error) != "" {
-		return parsed.Error, parsed.Issues
+func extractServerErrorDetails(body []byte, fallback string) (string, map[string]any) {
+	var parsed map[string]any
+	if err := json.Unmarshal(body, &parsed); err == nil && parsed != nil {
+		msg := fallback
+		if e, ok := parsed["error"].(string); ok && strings.TrimSpace(e) != "" {
+			msg = e
+		}
+		delete(parsed, "error")
+		return msg, parsed
 	}
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed != "" && len(trimmed) < 300 {

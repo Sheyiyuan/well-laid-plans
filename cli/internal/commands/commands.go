@@ -1468,8 +1468,10 @@ func (a *App) runTaskAdd(w *output.Writer, opts GlobalOptions, args []string) *o
 	return nil
 }
 
+var taskEditFlagDefs = append(slices.Clone(taskWriteFlagDefs), flagDef{Name: "expected-updated-at"})
+
 func (a *App) runTaskEdit(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
-	pf, err := parseCommandArgs(args, taskWriteFlagDefs)
+	pf, err := parseCommandArgs(args, taskEditFlagDefs)
 	if err != nil {
 		return err
 	}
@@ -1490,6 +1492,16 @@ func (a *App) runTaskEdit(w *output.Writer, opts GlobalOptions, args []string) *
 			"at least one field flag is required for edit",
 			"Run 'wlp schema task.edit' to see editable fields.",
 		)
+	}
+	if pf.Seen("expected-updated-at") {
+		expectedUpdatedAt := strings.TrimSpace(pf.String("expected-updated-at"))
+		if expectedUpdatedAt == "" {
+			return output.UsageError(
+				"--expected-updated-at cannot be empty",
+				"Pass the task's updatedAt timestamp from 'wlp task get <code>'.",
+			)
+		}
+		payload["expectedUpdatedAt"] = expectedUpdatedAt
 	}
 
 	c, _, err := resolveClient(opts)
@@ -1610,6 +1622,7 @@ func (a *App) runTaskMove(w *output.Writer, opts GlobalOptions, args []string) *
 		{Name: "bucket"},
 		{Name: "next"},
 		{Name: "note"},
+		{Name: "expected-updated-at"},
 	})
 	if err != nil {
 		return err
@@ -1617,7 +1630,7 @@ func (a *App) runTaskMove(w *output.Writer, opts GlobalOptions, args []string) *
 	if len(pf.positionals) != 1 {
 		return output.UsageError(
 			"task code is required",
-			"Usage: wlp task move <code> --bucket <in_progress|ready|watch|needs_decision|done> [--next <text>] [--note <text>]",
+			"Usage: wlp task move <code> --bucket <in_progress|ready|watch|needs_decision|done> [--next <text>] [--note <text>] [--expected-updated-at <iso>]",
 		)
 	}
 	code := strings.TrimSpace(pf.positionals[0])
@@ -1635,6 +1648,16 @@ func (a *App) runTaskMove(w *output.Writer, opts GlobalOptions, args []string) *
 	patchPayload := map[string]any{"bucket": bucket}
 	if pf.Seen("next") {
 		patchPayload["nextAction"] = pf.String("next")
+	}
+	if pf.Seen("expected-updated-at") {
+		expectedUpdatedAt := strings.TrimSpace(pf.String("expected-updated-at"))
+		if expectedUpdatedAt == "" {
+			return output.UsageError(
+				"--expected-updated-at cannot be empty",
+				"Pass the task's updatedAt timestamp from 'wlp task get <code>'.",
+			)
+		}
+		patchPayload["expectedUpdatedAt"] = expectedUpdatedAt
 	}
 
 	noteText := ""
@@ -1678,6 +1701,11 @@ func (a *App) runTaskMove(w *output.Writer, opts GlobalOptions, args []string) *
 		var noteResp client.NoteResponse
 		if err := c.Do("POST", notesPath, nil, map[string]any{"content": noteText}, &noteResp); err != nil {
 			return err
+		}
+		if noteResp.TaskUpdatedAt != "" {
+			moved.Task.UpdatedAt = noteResp.TaskUpdatedAt
+		} else if noteResp.Note.CreatedAt != "" {
+			moved.Task.UpdatedAt = noteResp.Note.CreatedAt
 		}
 		combined := map[string]any{
 			"task": moved.Task,
