@@ -177,7 +177,7 @@ function AppShell() {
   }
 
   if (!authChecked) {
-    return <div className="min-h-screen bg-surface" />;
+    return <div className="min-h-dvh bg-surface" />;
   }
 
   if (!isAuthorized) {
@@ -190,7 +190,7 @@ function AppShell() {
   }
 
   return (
-    <div className="flex min-h-screen bg-surface text-fg">
+    <div className="flex min-h-dvh bg-surface text-fg">
       <Sidebar
         data={{
           projects: workspace.projects,
@@ -229,7 +229,7 @@ function AppShell() {
         }}
       />
 
-      <div className="flex min-h-screen min-w-0 flex-1 flex-col">
+      <div className="flex min-h-dvh min-w-0 flex-1 flex-col">
         <TopBar
           onToggleSidebar={handleToggleSidebar}
           viewMode={workspace.viewMode}
@@ -258,7 +258,7 @@ function AppShell() {
             )}
           </main>
         ) : (
-          <main className="flex-1 px-3 pb-10 sm:px-6">
+          <main className="flex-1 px-3 pb-[calc(2.5rem+env(safe-area-inset-bottom))] sm:px-6">
             {workspace.loading && workspace.tasks.length === 0 ? (
               <div className="mt-4 space-y-2">
                 <div className="h-9 rounded-md bg-surface-secondary animate-pulse" />

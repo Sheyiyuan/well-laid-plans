@@ -8,6 +8,7 @@ export interface ThemeDefinition {
   id: ThemeId;
   name: string;
   colorScheme: "light" | "dark";
+  themeColor: string;
   preview: {
     bg: string;
     sidebar: string;
@@ -25,6 +26,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     id: "light",
     name: "Pure Light",
     colorScheme: "light",
+    themeColor: "#FFFFFF",
     preview: {
       bg: "#FFFFFF",
       sidebar: "#F5F5F5",
@@ -40,6 +42,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     id: "parchment",
     name: "Parchment",
     colorScheme: "light",
+    themeColor: "#EDE2CA",
     preview: {
       bg: "#EDE2CA",
       sidebar: "#E2D6BC",
@@ -55,6 +58,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     id: "tokyo-night",
     name: "Tokyo Night",
     colorScheme: "dark",
+    themeColor: "#1A1B26",
     preview: {
       bg: "#1A1B26",
       sidebar: "#16161E",
@@ -70,6 +74,7 @@ export const THEMES: readonly ThemeDefinition[] = [
     id: "one-dark",
     name: "One Dark Pro",
     colorScheme: "dark",
+    themeColor: "#282C34",
     preview: {
       bg: "#282C34",
       sidebar: "#21252B",
@@ -119,8 +124,13 @@ function applyThemeToDocument(theme: ThemeId, disableTransitions = false) {
     }
     root.dataset.themeSwitching = "1";
   }
+  const def = THEME_MAP[theme];
   root.dataset.theme = theme;
-  root.style.colorScheme = THEME_MAP[theme].colorScheme;
+  root.style.colorScheme = def.colorScheme;
+  const metaThemeColor = document.querySelector('meta[name="theme-color"]');
+  if (metaThemeColor) {
+    metaThemeColor.setAttribute("content", def.themeColor);
+  }
   if (disableTransitions) {
     void root.offsetHeight;
     themeSwitchRaf = requestAnimationFrame(() => {

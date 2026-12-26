@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <clipPath id="wlp-round-clip">
+      <rect x="16" y="16" width="480" height="480" rx="108" ry="108" />
+    </clipPath>
+    <linearGradient id="wlp-accent" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0EA5E9" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </linearGradient>
+    <filter id="wlp-shadow" x="-18%" y="-18%" width="136%" height="136%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0C4A6E" flood-opacity="0.14" />
+    </filter>
+  </defs>
+  <g clip-path="url(#wlp-round-clip)">
+    <g transform="rotate(-45 256 256)">
+      <rect x="-124.00" y="-200" width="127.67" height="912" fill="#FFFFFF" />
+      <rect x="2.67" y="-200" width="127.67" height="912" fill="#F5FAFE" />
+      <rect x="129.33" y="-200" width="127.67" height="912" fill="#E9F5FD" />
+      <rect x="256.00" y="-200" width="127.67" height="912" fill="#DCEFFB" />
+      <rect x="382.67" y="-200" width="127.67" height="912" fill="#CEE8FA" />
+      <rect x="509.33" y="-200" width="127.67" height="912" fill="#C2E1F8" />
+    </g>
+    <g transform="translate(92.7 90.8) scale(0.66)" filter="url(#wlp-shadow)">
+      <g fill="url(#wlp-accent)">
+        <polygon points="17.2,363.3 80.8,374.1 206.5,363.9 351.1,343.4 410.7,318.5 347.0,307.6 201.5,320.1 76.8,338.4" />
+        <polygon points="114.9,223.8 133.1,277.8 186.4,355.2 252.2,435.9 299.1,468.2 281.0,414.2 221.6,328.8 161.8,256.1" />
+        <polygon points="103.9,253.7 85.3,267.4 64.1,258.3 82.7,244.6" />
+        <polygon points="362.9,406.1 347.1,417.9 329.1,409.9 344.9,398.1" />
+      </g>
+      <polygon points="133.9,422.2 119.1,433.4 102.1,425.8 116.9,414.6" fill="#64748B" />
+      <polygon points="228.0,304.0 269.5,242.6 282.6,175.0 328.9,113.0 344.0,146.7 344.6,102.5 418.2,50.6 474.4,32.5 275.5,248.1" fill="#CFDCE8" />
+      <polygon points="228.0,304.0 279.7,251.9 477.6,35.5 456.6,95.9 404.4,177.3 338.7,236.5 285.7,257.4" fill="#334155" />
+    </g>
+  </g>
+  <rect x="17" y="17" width="478" height="478" rx="107" ry="107" fill="none" stroke="#0C4A6E" stroke-opacity="0.14" stroke-width="2" />
+</svg>

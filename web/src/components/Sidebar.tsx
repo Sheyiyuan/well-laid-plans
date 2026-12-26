@@ -132,7 +132,7 @@ export function Sidebar({ data, filters, actions, layout }: SidebarProps) {
     return (
       <div className="flex h-full w-56 flex-col bg-surface-secondary select-none">
         {/* Brand Header (h-12 aligned with TopBar) */}
-        <div className="flex h-12 shrink-0 items-center justify-between border-b border-line px-3.5">
+        <div className="flex h-[calc(3rem+env(safe-area-inset-top))] shrink-0 items-center justify-between border-b border-line px-3.5 pt-safe">
           <div className="flex items-center gap-2 min-w-0">
             <BrandLogo className="h-5 w-5 shrink-0" />
             <span className="truncate text-[14px] font-semibold tracking-tight text-fg">
@@ -524,7 +524,7 @@ export function Sidebar({ data, filters, actions, layout }: SidebarProps) {
         </div>
 
         {/* Fixed Bottom Account / API Key Bar */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line px-3 py-2.5">
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line px-3 pt-2.5 pb-[calc(0.625rem+env(safe-area-inset-bottom))]">
           <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-medium text-fg-secondary">
             <User className="h-3.5 w-3.5 shrink-0 text-fg-muted" />
             <span className="truncate">{data.username || "admin"}</span>
@@ -581,7 +581,7 @@ export function Sidebar({ data, filters, actions, layout }: SidebarProps) {
           layout.openDesktop ? "w-56 border-r" : "w-0 border-r-0"
         )}
       >
-        <div className="sticky top-0 h-screen w-56">{renderContent(false)}</div>
+        <div className="sticky top-0 h-dvh w-56">{renderContent(false)}</div>
       </aside>
 
       {/* Mobile Radix Slide-out Sheet (< lg) */}

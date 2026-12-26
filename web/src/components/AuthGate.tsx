@@ -55,7 +55,7 @@ export function AuthGate({ setupRequired, onSuccess }: AuthGateProps) {
   }
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-surface px-4 text-fg">
+    <div className="flex min-h-dvh items-center justify-center bg-surface px-4 pt-safe pb-safe text-fg">
       <div className="w-full max-w-[320px] space-y-6">
         <div className="flex flex-col items-center gap-2 select-none">
           <BrandLogo className="h-8 w-8" />

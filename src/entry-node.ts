@@ -121,6 +121,21 @@ app.use("/assets/*", async (c, next) => {
   }
 });
 
+app.use("/sw.js", async (c, next) => {
+  await next();
+  if (c.res.ok) {
+    c.header("Cache-Control", "no-cache");
+  }
+});
+
+app.use("/manifest.webmanifest", async (c, next) => {
+  await next();
+  if (c.res.ok) {
+    c.header("Content-Type", "application/manifest+json; charset=utf-8");
+    c.header("Cache-Control", "no-cache");
+  }
+});
+
 const serveIndexHtml = (c: Context) => {
   const html = getIndexHtml();
   if (html !== null) {
@@ -146,8 +161,13 @@ app.use(
 app.get("*", (c) => {
   if (
     c.req.path.startsWith("/api/") ||
+    c.req.path === "/api" ||
     c.req.path === "/mcp" ||
-    c.req.path.startsWith("/assets/")
+    c.req.path.startsWith("/mcp/") ||
+    c.req.path.startsWith("/assets/") ||
+    c.req.path === "/sw.js" ||
+    c.req.path === "/manifest.webmanifest" ||
+    /\.(?:js|css|png|svg|ico|webmanifest|map|txt|json|woff2?)$/i.test(c.req.path)
   ) {
     return c.json({ error: "Not Found" }, 404);
   }

@@ -20,7 +20,7 @@ This document defines the architecture, design constraints, and verification gat
 - `docs/`: Human deployment/operations manual (`docs/deployment.md`) and AI deployment/integration playbook (`docs/ai-guide.md`).
 - `.github/workflows/`: GitHub Actions CI (`ci.yml`) and tag release pipeline (`release.yml` for 6-platform `wlp` archives + GHCR multi-arch Docker image).
 - `tests/`: Automated backend, security, transaction, and MCP regression tests (`node:test`).
-- `assets/logo.svg`: Master vector brand logo (synced with `web/public/favicon.svg`).
+- `assets/logo.svg`, `assets/app-icon.svg`: Master vector brand logo (synced with `web/public/favicon.svg`) and PWA app icon source (exported to `web/public/{apple-touch-icon,icon-192,icon-512,icon-maskable-512}.png`).
 
 ## Architectural Invariants
 

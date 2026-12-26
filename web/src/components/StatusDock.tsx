@@ -29,7 +29,7 @@ export function StatusDock({
     <div
       role="toolbar"
       aria-label={t("matrix.statusDock")}
-      className="grid h-11 w-full shrink-0 grid-cols-5 divide-x divide-line border-t border-line bg-surface select-none"
+      className="grid h-[calc(2.75rem+env(safe-area-inset-bottom))] w-full shrink-0 grid-cols-5 divide-x divide-line border-t border-line bg-surface pb-safe select-none"
     >
       {BUCKETS.map((bucket) => {
         const label = getBucketLabel(bucket, locale);

@@ -106,7 +106,7 @@ export function TaskNoteComposer({
   return (
     <form
       onSubmit={handleSubmit}
-      className="flex items-center gap-2 border-t border-line bg-surface-elevated px-5 py-3"
+      className="flex items-center gap-2 border-t border-line bg-surface-elevated px-5 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
     >
       <Input
         value={noteInput}

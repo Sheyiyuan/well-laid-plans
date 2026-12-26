@@ -91,6 +91,14 @@ export default {
       headers.set("X-Content-Type-Options", "nosniff");
       headers.set("X-Frame-Options", "DENY");
       headers.set("Referrer-Policy", "same-origin");
+      if (assetRes.ok) {
+        if (pathname === "/sw.js") {
+          headers.set("Cache-Control", "no-cache");
+        } else if (pathname === "/manifest.webmanifest") {
+          headers.set("Content-Type", "application/manifest+json; charset=utf-8");
+          headers.set("Cache-Control", "no-cache");
+        }
+      }
       return new Response(assetRes.body, {
         status: assetRes.status,
         statusText: assetRes.statusText,

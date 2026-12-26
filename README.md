@@ -53,7 +53,7 @@
   <img src="assets/screenshots/mobile-overview.png" alt="移动端响应式四象限、侧栏抽屉与任务详情" width="100%" />
 </p>
 <p align="center">
-  <strong>跨设备响应式与多主题双语</strong> — 桌面与手机共享同一份数据，内置 <code>Pure Light</code> / <code>Parchment</code> / <code>Tokyo Night</code> / <code>One Dark Pro</code> 四套主题与中英双语（首次访问自动跟随浏览器语言，可在设置中随时切换）。
+  <strong>跨设备响应式、PWA 与多主题双语</strong> — 桌面与手机共享同一份数据，支持桌面/移动端独立 PWA 安装（状态栏与窗口标题栏随主题自动变色），内置 <code>Pure Light</code> / <code>Parchment</code> / <code>Tokyo Night</code> / <code>One Dark Pro</code> 四套主题与中英双语（首次访问自动跟随浏览器语言，可在设置中随时切换）。
 </p>
 
 ---

@@ -828,7 +828,7 @@ export function TaskDetailSheet({
         {liveTask ? (
           <div className="flex h-full flex-col">
             {/* Top header */}
-            <div className="flex items-center justify-between gap-2 border-b border-line px-5 py-3">
+            <div className="flex items-center justify-between gap-2 border-b border-line px-5 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-3">
               <div className="flex items-center gap-2 min-w-0">
                 {projects.length > 0 ? (
                   <Select
@@ -1238,7 +1238,7 @@ export function TaskDetailSheet({
         ) : (
           taskCode && (
             <div className="flex h-full flex-col">
-              <div className="flex items-center justify-between gap-2 border-b border-line px-5 py-3">
+              <div className="flex items-center justify-between gap-2 border-b border-line px-5 pt-[calc(0.75rem+env(safe-area-inset-top))] pb-3">
                 <span className="font-mono text-[12px] text-fg-muted truncate">
                   {taskCode}
                 </span>

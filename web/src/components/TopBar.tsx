@@ -48,7 +48,7 @@ export function TopBar({
   const { t } = useI18n();
 
   return (
-    <header className="sticky top-0 z-30 h-12 shrink-0 border-b border-line bg-surface/90 backdrop-blur-md">
+    <header className="sticky top-0 z-30 h-[calc(3rem+env(safe-area-inset-top))] shrink-0 border-b border-line bg-surface/90 pt-safe backdrop-blur-md">
       <div className="flex h-full items-center justify-between gap-2 px-3 sm:px-5">
         {/* Left: Sidebar Toggle + 2-View Segmented Control */}
         <div className="flex items-center gap-2 sm:gap-3 shrink-0">

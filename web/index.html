@@ -2,17 +2,26 @@
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#FFFFFF" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="计划妥当" />
     <title>计划妥当</title>
     <script>
       (function () {
         var valid = {
-          light: "light",
-          parchment: "light",
-          "tokyo-night": "dark",
-          "one-dark": "dark",
+          light: { scheme: "light", color: "#FFFFFF" },
+          parchment: { scheme: "light", color: "#EDE2CA" },
+          "tokyo-night": { scheme: "dark", color: "#1A1B26" },
+          "one-dark": { scheme: "dark", color: "#282C34" },
         };
         var t = "light";
         try {
@@ -21,7 +30,9 @@
         } catch (e) {}
         var d = document.documentElement;
         d.dataset.theme = t;
-        d.style.colorScheme = valid[t];
+        d.style.colorScheme = valid[t].scheme;
+        var tc = document.querySelector('meta[name="theme-color"]');
+        if (tc) tc.setAttribute("content", valid[t].color);
 
         var l = "";
         try {
