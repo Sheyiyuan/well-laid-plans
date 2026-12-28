@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Send, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useConfirm } from "@/components/ui/confirm-dialog";
@@ -83,12 +83,25 @@ export function TaskNotesList({
 
 export function TaskNoteComposer({
   onAddNote,
+  onBusyChange,
 }: {
   onAddNote: (content: string) => Promise<boolean>;
+  onBusyChange?: (busy: boolean) => void;
 }) {
   const { t } = useI18n();
   const [noteInput, setNoteInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
+
+  const isBusy = noteInput.trim().length > 0 || submitting;
+  useEffect(() => {
+    onBusyChange?.(isBusy);
+  }, [isBusy, onBusyChange]);
+
+  useEffect(() => {
+    return () => {
+      onBusyChange?.(false);
+    };
+  }, [onBusyChange]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();

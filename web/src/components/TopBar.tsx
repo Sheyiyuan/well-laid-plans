@@ -3,6 +3,7 @@ import {
   Grid2x2,
   PanelLeft,
   Plus,
+  RefreshCw,
   Search,
   Table2,
   X,
@@ -24,6 +25,8 @@ interface TopBarProps {
   searchQuery: string;
   onSearchChange: (q: string) => void;
   searchInputRef?: RefObject<HTMLInputElement | null>;
+  onRefresh: () => void;
+  syncing?: boolean;
   onOpenCreateTask: () => void;
 }
 
@@ -43,6 +46,8 @@ export function TopBar({
   searchQuery,
   onSearchChange,
   searchInputRef,
+  onRefresh,
+  syncing = false,
   onOpenCreateTask,
 }: TopBarProps) {
   const { t } = useI18n();
@@ -130,6 +135,24 @@ export function TopBar({
               </button>
             )}
           </div>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={onRefresh}
+                aria-label={t("topBar.refresh")}
+                aria-keyshortcuts="r"
+                aria-busy={syncing}
+                className="inline-flex h-7.5 w-7.5 shrink-0 items-center justify-center rounded-md text-fg-muted transition-colors hover:bg-surface-hover hover:text-fg cursor-pointer"
+              >
+                <RefreshCw
+                  className={cn("h-3.5 w-3.5", syncing && "animate-spin")}
+                />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>{t("topBar.refreshTooltip")}</TooltipContent>
+          </Tooltip>
 
           <Button
             onClick={onOpenCreateTask}

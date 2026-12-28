@@ -78,6 +78,15 @@ export interface Digest {
   updatedAt: string;
 }
 
+export interface WorkspaceProbe {
+  revision: string;
+  activeTaskCount: number;
+  archivedCount: number;
+  projectCount: number;
+  maxActiveTaskUpdatedAt: string;
+  activeUpdatedChecksum?: string;
+}
+
 export interface FilterState {
   projectId?: string;
   bucket?: Bucket;

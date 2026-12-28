@@ -20,6 +20,7 @@ import {
 } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import type { AuthStatus } from "@/lib/types";
+import { clearWorkspaceCache } from "@/lib/workspaceCache";
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -57,6 +58,8 @@ function AppShell() {
   );
 
   const workspace = useWorkspace(isAuthorized);
+  const resetForLogoutRef = useRef(workspace.resetForLogout);
+  resetForLogoutRef.current = workspace.resetForLogout;
 
   const checkAuth = useCallback(async () => {
     try {
@@ -79,6 +82,8 @@ function AppShell() {
 
   useEffect(() => {
     setUnauthorizedListener(() => {
+      clearWorkspaceCache();
+      resetForLogoutRef.current();
       setAuthStatus((prev) => ({
         setupRequired: prev?.setupRequired ?? false,
         authenticated: false,
@@ -125,6 +130,9 @@ function AppShell() {
       } else if (e.key === "2" && !e.shiftKey) {
         e.preventDefault();
         workspace.changeViewMode("table");
+      } else if (e.key === "r" && !e.shiftKey) {
+        e.preventDefault();
+        workspace.refreshAll({ manual: true });
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -138,6 +146,7 @@ function AppShell() {
     sidebarMobileOpen,
     workspace.selectedTaskCode,
     workspace.changeViewMode,
+    workspace.refreshAll,
   ]);
 
   const handleCloseMobileSidebar = useCallback(() => {
@@ -237,6 +246,8 @@ function AppShell() {
           searchQuery={workspace.filters.q ?? ""}
           onSearchChange={workspace.setSearchQuery}
           searchInputRef={searchInputRef}
+          onRefresh={() => workspace.refreshAll({ manual: true })}
+          syncing={workspace.syncing}
           onOpenCreateTask={() => setCreateTaskOpen(true)}
         />
 

@@ -13,15 +13,34 @@ import type {
   Bucket,
   CreateTaskInput,
   Digest,
-  EpicInfo,
   FilterState,
   Project,
   Task,
   UpdateTaskInput,
   ViewMode,
 } from "@/lib/types";
+import {
+  clearWorkspaceCache,
+  readWorkspaceCache,
+  writeWorkspaceCache,
+} from "@/lib/workspaceCache";
+import {
+  applyProjectCounts,
+  computeActiveUpdatedChecksum,
+  deriveAvailableEpics,
+  deriveAvailableTags,
+  deriveDigest,
+  deriveProjectCounts,
+  filterWorkspaceTasks,
+  getMaxUpdatedAt,
+  recomputeTaskDependencies,
+  stripTaskDetail,
+  type LocalDepState,
+} from "@/lib/workspaceLogic";
 
 const VIEW_STORAGE_KEY = "wlp_view";
+const FOCUS_REVALIDATE_THROTTLE_MS = 4_000;
+const POLL_INTERVAL_MS = 30_000;
 
 const EMPTY_FILTERS: FilterState = {
   tags: [],
@@ -115,6 +134,12 @@ function buildWorkspaceUrl(
   return `${window.location.pathname}${search}${window.location.hash}`;
 }
 
+export interface RefreshOptions {
+  manual?: boolean;
+  silent?: boolean;
+  bumpArchive?: boolean;
+}
+
 export function useWorkspace(isAuthorized: boolean) {
   const toast = useToast();
   const { locale } = useI18n();
@@ -123,24 +148,19 @@ export function useWorkspace(isAuthorized: boolean) {
     () =>
       typeof window !== "undefined"
         ? parseWorkspaceUrl(window.location.search, readStoredViewMode())
-        : { viewMode: "matrix" as ViewMode, filters: EMPTY_FILTERS, taskCode: null },
+        : {
+            viewMode: "matrix" as ViewMode,
+            filters: EMPTY_FILTERS,
+            taskCode: null,
+          },
     []
   );
 
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [tasks, setTasks] = useState<Task[]>([]);
-  const [allTasksIndex, setAllTasksIndex] = useState<Task[]>([]);
+  // Authoritative single-source workspace snapshot
+  const [rawProjects, setRawProjects] = useState<Project[]>([]);
+  const [allTasks, setAllTasks] = useState<Task[]>([]);
   const [archivedCount, setArchivedCount] = useState(0);
-  const [globalCounts, setGlobalCounts] = useState<{
-    total: number;
-    byProject: Record<string, number>;
-  }>({ total: 0, byProject: {} });
   const [archiveRefreshSignal, setArchiveRefreshSignal] = useState(0);
-  const [rawTags, setRawTags] = useState<
-    Array<string | { name: string; count: number }>
-  >([]);
-  const [rawEpics, setRawEpics] = useState<Array<string | EpicInfo>>([]);
-  const [digest, setDigest] = useState<Digest | null>(null);
 
   const [viewMode, setViewMode] = useState<ViewMode>(initialUrlState.viewMode);
   const [groupByEpic, setGroupByEpic] = useState(false);
@@ -150,14 +170,19 @@ export function useWorkspace(isAuthorized: boolean) {
   );
   const [selectedTaskSeed, setSelectedTaskSeed] = useState<Task | null>(null);
   const [loading, setLoading] = useState(true);
+  const [syncing, setSyncing] = useState(false);
 
-  const tasksAbortRef = useRef<AbortController | null>(null);
-  const tasksSeqRef = useRef(0);
-  const indexSeqRef = useRef(0);
-  const allTasksRef = useRef<Task[]>([]);
-  allTasksRef.current = allTasksIndex.length > 0 ? allTasksIndex : tasks;
+  // Refs for synchronous access, coalescing, and logout/401 race protection
+  const isAuthorizedRef = useRef(isAuthorized);
+  isAuthorizedRef.current = isAuthorized;
 
-  // Keep refs to current URL state for synchronous pushState calls
+  const rawProjectsRef = useRef<Project[]>(rawProjects);
+  rawProjectsRef.current = rawProjects;
+  const allTasksRef = useRef<Task[]>(allTasks);
+  allTasksRef.current = allTasks;
+  const archivedCountRef = useRef<number>(archivedCount);
+  archivedCountRef.current = archivedCount;
+
   const viewModeRef = useRef(viewMode);
   viewModeRef.current = viewMode;
   const filtersRef = useRef(filters);
@@ -165,15 +190,40 @@ export function useWorkspace(isAuthorized: boolean) {
   const selectedTaskCodeRef = useRef(selectedTaskCode);
   selectedTaskCodeRef.current = selectedTaskCode;
 
-  const isFiltered = Boolean(
-    filters.projectId ||
-      filters.bucket ||
-      filters.tags.length > 0 ||
-      filters.epic ||
-      filters.q?.trim()
+  const syncEpochRef = useRef(0);
+  const syncAbortRef = useRef<AbortController | null>(null);
+  const syncInFlightRef = useRef<Promise<void> | null>(null);
+  const syncPendingRef = useRef<{
+    silent: boolean;
+    manual: boolean;
+    bumpArchive: boolean;
+  } | null>(null);
+  const probeInFlightRef = useRef<Promise<void> | null>(null);
+  const lastRevisionRef = useRef<string | null>(null);
+  const lastRevalidateAtRef = useRef(0);
+
+  const persistSnapshot = useCallback(
+    (nextProjects: Project[], nextTasks: Task[], nextArchived: number) => {
+      if (!isAuthorizedRef.current) return;
+      writeWorkspaceCache({
+        projects: nextProjects,
+        allTasks: nextTasks,
+        archivedCount: nextArchived,
+      });
+    },
+    []
   );
-  const isFilteredRef = useRef(isFiltered);
-  isFilteredRef.current = isFiltered;
+
+  const commitAllTasks = useCallback(
+    (updater: (prev: Task[]) => Task[]) => {
+      const next = updater(allTasksRef.current);
+      allTasksRef.current = next;
+      setAllTasks(next);
+      persistSnapshot(rawProjectsRef.current, next, archivedCountRef.current);
+      return next;
+    },
+    [persistSnapshot]
+  );
 
   // Sync viewMode & filters to URL silently via replaceState
   useEffect(() => {
@@ -253,148 +303,341 @@ export function useWorkspace(isAuthorized: boolean) {
     }
   }, []);
 
-  const loadProjects = useCallback(async () => {
-    try {
-      const fetchedProjects = await api.getProjects();
-      setProjects(fetchedProjects);
-    } catch (err) {
-      if (!isUnauthorizedError(err)) {
-        toast.error(
-          getErrorMessage(err, translateCurrent("workspace.loadProjectsError"))
-        );
-      }
-    }
-  }, [toast]);
+  const syncWorkspace = useCallback(
+    (opts?: RefreshOptions): Promise<void> => {
+      if (!isAuthorizedRef.current) return Promise.resolve();
 
-  const loadArchivedCount = useCallback(async () => {
-    try {
-      const count = await api.getArchivedCount();
-      setArchivedCount(count);
-    } catch (err) {
-      if (!isUnauthorizedError(err) && !isAbortError(err)) {
-        toast.error(
-          getErrorMessage(
-            err,
-            translateCurrent("workspace.loadArchivedCountError")
-          )
-        );
-      }
-    }
-  }, [toast]);
+      const manual = Boolean(opts?.manual);
+      const silent = manual ? false : Boolean(opts?.silent);
+      const bumpArchive = manual || Boolean(opts?.bumpArchive);
 
-  const loadAllTasksIndex = useCallback(async () => {
-    const seq = ++indexSeqRef.current;
-    try {
-      const res = await api.getTasks({}, { compact: true });
-      if (seq !== indexSeqRef.current) return;
-      setAllTasksIndex(res.tasks);
-      const byProject: Record<string, number> = {};
-      for (const item of res.tasks) {
-        byProject[item.projectId] = (byProject[item.projectId] ?? 0) + 1;
+      if (syncInFlightRef.current) {
+        const prev = syncPendingRef.current;
+        syncPendingRef.current = {
+          silent: (prev?.silent ?? true) && silent,
+          manual: (prev?.manual ?? false) || manual,
+          bumpArchive: (prev?.bumpArchive ?? false) || bumpArchive,
+        };
+        return syncInFlightRef.current;
       }
-      setGlobalCounts({ total: res.tasks.length, byProject });
-    } catch (err) {
-      if (!isUnauthorizedError(err) && !isAbortError(err)) {
-        // Silent fallback: visible tasks list still works
-      }
-    }
-  }, []);
 
-  const loadTasksAndDigest = useCallback(
-    async (currentFilters: FilterState) => {
-      tasksAbortRef.current?.abort();
+      const epoch = syncEpochRef.current;
       const controller = new AbortController();
-      tasksAbortRef.current = controller;
-      const seq = ++tasksSeqRef.current;
+      syncAbortRef.current = controller;
+      lastRevalidateAtRef.current = Date.now();
+      setSyncing(true);
 
-      try {
-        const [tasksRes, digestRes] = await Promise.all([
-          api.getTasks(currentFilters, {
-            compact: true,
-            signal: controller.signal,
-          }),
-          api.getDigest(
-            {
-              projectId: currentFilters.projectId,
-              tags: currentFilters.tags,
-              epic: currentFilters.epic,
-              q: currentFilters.q,
-            },
-            controller.signal
-          ),
-        ]);
-        if (seq !== tasksSeqRef.current) return;
+      const promise = (async () => {
+        try {
+          const [fetchedProjects, tasksRes, probeRes] = await Promise.all([
+            api.getProjects(controller.signal),
+            api.getTasks({}, { compact: true, signal: controller.signal }),
+            api.getSyncProbe(controller.signal).catch((err) => {
+              if (isUnauthorizedError(err) || isAbortError(err)) throw err;
+              return null;
+            }),
+          ]);
 
-        setTasks(tasksRes.tasks);
-        setRawTags(tasksRes.tags);
-        setRawEpics(tasksRes.epics);
-        setDigest(digestRes);
-
-        const isUnfiltered =
-          !currentFilters.projectId &&
-          !currentFilters.bucket &&
-          currentFilters.tags.length === 0 &&
-          !currentFilters.epic &&
-          !currentFilters.q?.trim();
-        if (isUnfiltered) {
-          indexSeqRef.current += 1;
-          setAllTasksIndex(tasksRes.tasks);
-          const byProject: Record<string, number> = {};
-          for (const item of tasksRes.tasks) {
-            byProject[item.projectId] = (byProject[item.projectId] ?? 0) + 1;
+          let nextArchivedCount =
+            probeRes && probeRes.archivedCount >= 0
+              ? probeRes.archivedCount
+              : -1;
+          if (nextArchivedCount < 0) {
+            nextArchivedCount = await api.getArchivedCount(controller.signal);
           }
-          setGlobalCounts({ total: tasksRes.tasks.length, byProject });
-        }
-      } catch (err) {
-        if (seq !== tasksSeqRef.current || isAbortError(err)) {
-          return;
-        }
-        if (!isUnauthorizedError(err)) {
-          toast.error(
-            getErrorMessage(err, translateCurrent("workspace.loadTasksError"))
-          );
-        }
-      } finally {
-        if (seq === tasksSeqRef.current) {
+
+          if (epoch !== syncEpochRef.current || !isAuthorizedRef.current) {
+            return;
+          }
+
+          const compactTasks = tasksRes.tasks.map(stripTaskDetail);
+          rawProjectsRef.current = fetchedProjects;
+          allTasksRef.current = compactTasks;
+          archivedCountRef.current = nextArchivedCount;
+
+          setRawProjects(fetchedProjects);
+          setAllTasks(compactTasks);
+          setArchivedCount(nextArchivedCount);
           setLoading(false);
+
+          persistSnapshot(fetchedProjects, compactTasks, nextArchivedCount);
+
+          const checksumMatches =
+            !probeRes?.activeUpdatedChecksum ||
+            computeActiveUpdatedChecksum(compactTasks) ===
+              probeRes.activeUpdatedChecksum;
+
+          if (
+            probeRes &&
+            probeRes.revision &&
+            probeRes.projectCount === fetchedProjects.length &&
+            probeRes.activeTaskCount === compactTasks.length &&
+            getMaxUpdatedAt(compactTasks) >= probeRes.maxActiveTaskUpdatedAt &&
+            checksumMatches
+          ) {
+            lastRevisionRef.current = probeRes.revision;
+          } else {
+            lastRevisionRef.current = null;
+          }
+
+          if (bumpArchive) {
+            setArchiveRefreshSignal((n) => n + 1);
+          }
+        } catch (err) {
+          if (
+            epoch !== syncEpochRef.current ||
+            !isAuthorizedRef.current ||
+            isAbortError(err)
+          ) {
+            return;
+          }
+          if (!isUnauthorizedError(err) && !silent) {
+            toast.error(
+              getErrorMessage(err, translateCurrent("workspace.loadTasksError"))
+            );
+          }
+        } finally {
+          if (syncAbortRef.current === controller) {
+            syncAbortRef.current = null;
+          }
+          syncInFlightRef.current = null;
+          lastRevalidateAtRef.current = Date.now();
+
+          if (epoch === syncEpochRef.current && isAuthorizedRef.current) {
+            setLoading(false);
+            setSyncing(false);
+
+            const pending = syncPendingRef.current;
+            syncPendingRef.current = null;
+            if (pending) {
+              void syncWorkspace(pending);
+            }
+          }
         }
-      }
+      })();
+
+      syncInFlightRef.current = promise;
+      return promise;
     },
-    [toast]
+    [persistSnapshot, toast]
   );
 
-  const refreshAll = useCallback(() => {
-    void loadProjects();
-    void loadTasksAndDigest(filtersRef.current);
-    void loadArchivedCount();
-    if (isFilteredRef.current) {
-      void loadAllTasksIndex();
-    }
-    setArchiveRefreshSignal((n) => n + 1);
-  }, [loadProjects, loadTasksAndDigest, loadArchivedCount, loadAllTasksIndex]);
+  const probeAndSyncIfChanged = useCallback(
+    (opts?: { reconcileLocal?: boolean }): Promise<void> => {
+      if (!isAuthorizedRef.current) return Promise.resolve();
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return Promise.resolve();
+      }
+      if (syncInFlightRef.current || probeInFlightRef.current) {
+        return probeInFlightRef.current ?? syncInFlightRef.current ?? Promise.resolve();
+      }
 
-  useEffect(() => {
-    if (!isAuthorized) return;
-    void loadProjects();
-    void loadArchivedCount();
-    if (isFilteredRef.current) {
-      void loadAllTasksIndex();
-    }
-  }, [isAuthorized, loadProjects, loadArchivedCount, loadAllTasksIndex]);
+      const epoch = syncEpochRef.current;
+      lastRevalidateAtRef.current = Date.now();
 
+      const promise = (async () => {
+        try {
+          const probe = await api.getSyncProbe();
+          if (epoch !== syncEpochRef.current || !isAuthorizedRef.current) {
+            return;
+          }
+
+          if (!probe.revision) {
+            await syncWorkspace({ silent: true, bumpArchive: true });
+            return;
+          }
+
+          if (
+            lastRevisionRef.current !== null &&
+            probe.revision === lastRevisionRef.current
+          ) {
+            return;
+          }
+
+          if (
+            opts?.reconcileLocal &&
+            Boolean(probe.activeUpdatedChecksum) &&
+            probe.projectCount === rawProjectsRef.current.length &&
+            probe.activeTaskCount === allTasksRef.current.length &&
+            getMaxUpdatedAt(allTasksRef.current) >=
+              probe.maxActiveTaskUpdatedAt &&
+            computeActiveUpdatedChecksum(allTasksRef.current) ===
+              probe.activeUpdatedChecksum
+          ) {
+            lastRevisionRef.current = probe.revision;
+            if (
+              probe.archivedCount >= 0 &&
+              probe.archivedCount !== archivedCountRef.current
+            ) {
+              archivedCountRef.current = probe.archivedCount;
+              setArchivedCount(probe.archivedCount);
+              persistSnapshot(
+                rawProjectsRef.current,
+                allTasksRef.current,
+                probe.archivedCount
+              );
+            }
+            return;
+          }
+
+          await syncWorkspace({ silent: true, bumpArchive: true });
+        } catch (err) {
+          if (isUnauthorizedError(err) || isAbortError(err)) {
+            return;
+          }
+          // Silent background probe failure; next focus/poll retries naturally.
+        } finally {
+          probeInFlightRef.current = null;
+          lastRevalidateAtRef.current = Date.now();
+        }
+      })();
+
+      probeInFlightRef.current = promise;
+      return promise;
+    },
+    [persistSnapshot, syncWorkspace]
+  );
+
+  const refreshAll = useCallback(
+    (opts?: RefreshOptions) => {
+      const normalizedOpts =
+        opts && typeof opts === "object"
+          ? opts
+          : { silent: false, bumpArchive: true };
+      void syncWorkspace({
+        manual: normalizedOpts.manual,
+        silent: normalizedOpts.manual ? false : (normalizedOpts.silent ?? false),
+        bumpArchive: normalizedOpts.bumpArchive ?? true,
+      });
+    },
+    [syncWorkspace]
+  );
+
+  // Hydrate immediately from SWR localStorage cache when authorized, then revalidate silently
   useEffect(() => {
-    if (!isAuthorized) return;
-    const timer = window.setTimeout(
-      () => {
-        void loadTasksAndDigest(filters);
-      },
-      filters.q ? 160 : 0
-    );
+    if (!isAuthorized) {
+      syncEpochRef.current += 1;
+      syncAbortRef.current?.abort();
+      syncAbortRef.current = null;
+      syncInFlightRef.current = null;
+      syncPendingRef.current = null;
+      probeInFlightRef.current = null;
+      lastRevisionRef.current = null;
+      setSyncing(false);
+      return;
+    }
+
+    const cached = readWorkspaceCache();
+    if (cached) {
+      rawProjectsRef.current = cached.projects;
+      allTasksRef.current = cached.allTasks;
+      archivedCountRef.current = cached.archivedCount;
+      setRawProjects(cached.projects);
+      setAllTasks(cached.allTasks);
+      setArchivedCount(cached.archivedCount);
+      setLoading(false);
+
+      if (selectedTaskCodeRef.current) {
+        const seed =
+          cached.allTasks.find(
+            (item) =>
+              item.code.toUpperCase() ===
+              selectedTaskCodeRef.current?.toUpperCase()
+          ) ?? null;
+        if (seed) setSelectedTaskSeed(seed);
+      }
+    }
+
+    void syncWorkspace({ silent: Boolean(cached) });
+
     return () => {
-      window.clearTimeout(timer);
-      tasksAbortRef.current?.abort();
+      syncAbortRef.current?.abort();
     };
-  }, [isAuthorized, filters, loadTasksAndDigest]);
+  }, [isAuthorized, syncWorkspace]);
+
+  // Foreground smart polling (30s) + focus/visibility return revalidation (4s throttle)
+  useEffect(() => {
+    if (
+      !isAuthorized ||
+      typeof window === "undefined" ||
+      typeof document === "undefined"
+    ) {
+      return;
+    }
+
+    let pollTimer: number | null = null;
+
+    const stopPolling = () => {
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const startPolling = () => {
+      if (pollTimer !== null || document.visibilityState !== "visible") {
+        return;
+      }
+      pollTimer = window.setInterval(() => {
+        if (document.visibilityState !== "visible") {
+          stopPolling();
+          return;
+        }
+        void probeAndSyncIfChanged();
+      }, POLL_INTERVAL_MS);
+    };
+
+    const revalidateOnReturn = () => {
+      if (document.visibilityState !== "visible") return;
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        return;
+      }
+      if (
+        Date.now() - lastRevalidateAtRef.current <
+        FOCUS_REVALIDATE_THROTTLE_MS
+      ) {
+        return;
+      }
+      void probeAndSyncIfChanged();
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        startPolling();
+        revalidateOnReturn();
+      } else {
+        stopPolling();
+      }
+    };
+
+    const handleFocus = () => {
+      revalidateOnReturn();
+    };
+
+    if (document.visibilityState === "visible") {
+      startPolling();
+    }
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener("focus", handleFocus);
+
+    return () => {
+      stopPolling();
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.removeEventListener("focus", handleFocus);
+    };
+  }, [isAuthorized, probeAndSyncIfChanged]);
+
+  // Zero-latency in-memory derivations (ZERO network requests on project/filter switch)
+  const projectCounts = useMemo(
+    () => deriveProjectCounts(allTasks),
+    [allTasks]
+  );
+
+  const projects = useMemo(
+    () => applyProjectCounts(rawProjects, projectCounts),
+    [rawProjects, projectCounts]
+  );
 
   const projectsById = useMemo(() => {
     const map: Record<string, Project> = {};
@@ -404,77 +647,27 @@ export function useWorkspace(isAuthorized: boolean) {
     return map;
   }, [projects]);
 
-  const sidebarTotalTaskCount = useMemo(() => {
-    const hasActiveCounts =
-      projects.length > 0 &&
-      projects.every((p) => typeof p.activeTaskCount === "number");
-    if (hasActiveCounts) {
-      return projects.reduce((sum, p) => sum + (p.activeTaskCount ?? 0), 0);
-    }
-    return globalCounts.total || digest?.total || tasks.length;
-  }, [projects, globalCounts.total, digest?.total, tasks.length]);
+  const sidebarTotalTaskCount = allTasks.length;
 
-  const visibleTasks = useMemo(() => {
-    if (filters.tags.length <= 1) return tasks;
-    return tasks.filter((item) =>
-      filters.tags.every((tag) => item.tags.includes(tag))
-    );
-  }, [tasks, filters.tags]);
+  const filteredTasks = useMemo(
+    () => filterWorkspaceTasks(allTasks, filters),
+    [allTasks, filters]
+  );
 
-  const availableTags = useMemo(() => {
-    const countMap = new Map<string, number>();
-    for (const item of tasks) {
-      for (const tag of item.tags) {
-        countMap.set(tag, (countMap.get(tag) ?? 0) + 1);
-      }
-    }
-    for (const item of rawTags) {
-      if (typeof item === "string") {
-        if (!countMap.has(item)) {
-          countMap.set(item, 0);
-        }
-      } else if (item && typeof item.name === "string") {
-        if (!countMap.has(item.name)) {
-          countMap.set(item.name, item.count);
-        }
-      }
-    }
-    return Array.from(countMap.entries())
-      .map(([name, count]) => ({ name, count }))
-      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, locale));
-  }, [rawTags, tasks, locale]);
+  const digest = useMemo<Digest>(
+    () => deriveDigest(allTasks, filters),
+    [allTasks, filters]
+  );
 
-  const availableEpics = useMemo<EpicInfo[]>(() => {
-    const map = new Map<string, EpicInfo>();
-    let hasStructuredEpics = false;
-    for (const item of rawEpics) {
-      if (typeof item === "string") {
-        if (!map.has(item)) map.set(item, { name: item, total: 0, done: 0 });
-      } else if (item && typeof item.name === "string") {
-        hasStructuredEpics = true;
-        map.set(item.name, item);
-      }
-    }
+  const availableTags = useMemo(
+    () => deriveAvailableTags(allTasks, filteredTasks, filters.projectId, locale),
+    [allTasks, filteredTasks, filters.projectId, locale]
+  );
 
-    if (!hasStructuredEpics) {
-      const stats = new Map<string, { total: number; done: number }>();
-      for (const item of tasks) {
-        const epicName = item.epic?.trim();
-        if (!epicName) continue;
-        const curr = stats.get(epicName) ?? { total: 0, done: 0 };
-        curr.total += 1;
-        if (item.bucket === "done") curr.done += 1;
-        stats.set(epicName, curr);
-      }
-      for (const [name, st] of stats.entries()) {
-        map.set(name, { name, total: st.total, done: st.done });
-      }
-    }
-
-    return Array.from(map.values()).sort((a, b) =>
-      a.name.localeCompare(b.name, locale)
-    );
-  }, [rawEpics, tasks, locale]);
+  const availableEpics = useMemo(
+    () => deriveAvailableEpics(allTasks, filters.projectId, locale),
+    [allTasks, filters.projectId, locale]
+  );
 
   const hasActiveFilters = useMemo(() => {
     return Boolean(
@@ -501,7 +694,9 @@ export function useWorkspace(isAuthorized: boolean) {
       const exists = prev.tags.includes(tag);
       return {
         ...prev,
-        tags: exists ? prev.tags.filter((item) => item !== tag) : [...prev.tags, tag],
+        tags: exists
+          ? prev.tags.filter((item) => item !== tag)
+          : [...prev.tags, tag],
       };
     });
   }, []);
@@ -527,24 +722,55 @@ export function useWorkspace(isAuthorized: boolean) {
   const createProject = useCallback(
     async (input: { name: string; color: string; prefix?: string }) => {
       const created = await api.createProject(input);
-      setProjects((prev) => [...prev, created]);
+      const nextProjects = [...rawProjectsRef.current, created];
+      rawProjectsRef.current = nextProjects;
+      setRawProjects(nextProjects);
+      persistSnapshot(
+        nextProjects,
+        allTasksRef.current,
+        archivedCountRef.current
+      );
       selectProject(created.id);
+      lastRevisionRef.current = null;
+      void probeAndSyncIfChanged({ reconcileLocal: true });
     },
-    [selectProject]
+    [persistSnapshot, probeAndSyncIfChanged, selectProject]
   );
 
   const deleteProject = useCallback(
     async (project: Project) => {
-      const prevProjects = projects;
-      setProjects((prev) => prev.filter((p) => p.id !== project.id));
+      const prevProjects = rawProjectsRef.current;
+      const prevTasks = allTasksRef.current;
+      const removedCodes = new Set(
+        prevTasks
+          .filter((item) => item.projectId === project.id)
+          .map((item) => item.code.toUpperCase())
+      );
+      const nextProjects = prevProjects.filter((p) => p.id !== project.id);
+      const remainingTasks = recomputeTaskDependencies(
+        prevTasks.filter((item) => item.projectId !== project.id),
+        { removedCodes }
+      );
+
+      rawProjectsRef.current = nextProjects;
+      allTasksRef.current = remainingTasks;
+      setRawProjects(nextProjects);
+      setAllTasks(remainingTasks);
+      persistSnapshot(nextProjects, remainingTasks, archivedCountRef.current);
+
       if (filtersRef.current.projectId === project.id) {
         selectProject(undefined);
       }
       try {
         await api.deleteProject(project.id);
-        refreshAll();
+        lastRevisionRef.current = null;
+        void syncWorkspace({ silent: true, bumpArchive: true });
       } catch (err) {
-        setProjects(prevProjects);
+        rawProjectsRef.current = prevProjects;
+        allTasksRef.current = prevTasks;
+        setRawProjects(prevProjects);
+        setAllTasks(prevTasks);
+        persistSnapshot(prevProjects, prevTasks, archivedCountRef.current);
         if (!isUnauthorizedError(err)) {
           toast.error(
             getErrorMessage(
@@ -553,24 +779,31 @@ export function useWorkspace(isAuthorized: boolean) {
             )
           );
         }
-        void loadProjects();
+        void syncWorkspace({ silent: true });
       }
     },
-    [projects, selectProject, refreshAll, toast, loadProjects]
+    [persistSnapshot, selectProject, syncWorkspace, toast]
   );
 
   const createTask = useCallback(
     async (input: CreateTaskInput) => {
-      const created = await api.createTask(input);
-      setTasks((prev) => [created, ...prev]);
-      setAllTasksIndex((prev) => [created, ...prev]);
-      void loadTasksAndDigest(filtersRef.current);
-      void loadProjects();
-      if (isFilteredRef.current) {
-        void loadAllTasksIndex();
+      const created = stripTaskDetail(await api.createTask(input));
+      const projectKnown = rawProjectsRef.current.some(
+        (p) => p.id === created.projectId
+      );
+      commitAllTasks((prev) =>
+        recomputeTaskDependencies([created, ...prev], {
+          changedCodes: [created.code],
+        })
+      );
+      lastRevisionRef.current = null;
+      if (!projectKnown) {
+        void syncWorkspace({ silent: true });
+      } else {
+        void probeAndSyncIfChanged({ reconcileLocal: true });
       }
     },
-    [loadTasksAndDigest, loadProjects, loadAllTasksIndex]
+    [commitAllTasks, probeAndSyncIfChanged, syncWorkspace]
   );
 
   const patchTask = useCallback(
@@ -579,9 +812,27 @@ export function useWorkspace(isAuthorized: boolean) {
       patch: UpdateTaskInput,
       opts?: { rethrowConflict?: boolean }
     ): Promise<Task | null> => {
+      const prevTasks = allTasksRef.current;
       const { expectedUpdatedAt: _ignored, ...optimisticPatch } = patch;
-      const applyOptimistic = (list: Task[]) =>
-        list.map((item) => {
+      const targetBefore = prevTasks.find((item) => item.code === code);
+
+      commitAllTasks((list) => {
+        if (optimisticPatch.archived === true) {
+          const extra = new Map<string, LocalDepState>();
+          if (targetBefore) {
+            extra.set(code.toUpperCase(), {
+              bucket: optimisticPatch.bucket ?? targetBefore.bucket,
+              archivedAt: new Date().toISOString(),
+            });
+          }
+          const filtered = list.filter((item) => item.code !== code);
+          return recomputeTaskDependencies(filtered, {
+            changedCodes: [code],
+            extraDepStates: extra,
+          });
+        }
+
+        const updatedList = list.map((item) => {
           if (item.code !== code) return item;
           const nextPriority = optimisticPatch.priority ?? item.priority;
           const nextUrgency = optimisticPatch.urgency ?? item.urgency;
@@ -591,40 +842,86 @@ export function useWorkspace(isAuthorized: boolean) {
             quadrant: computeQuadrant(nextPriority, nextUrgency),
           };
         });
-      setTasks(applyOptimistic);
-      setAllTasksIndex(applyOptimistic);
+
+        const bucketChanged = optimisticPatch.bucket !== undefined;
+        const depsChanged = optimisticPatch.dependsOn !== undefined;
+        if (!bucketChanged && !depsChanged) {
+          return updatedList;
+        }
+        return recomputeTaskDependencies(updatedList, {
+          changedCodes: bucketChanged ? [code] : undefined,
+          selfChangedCodes: depsChanged ? [code] : undefined,
+        });
+      });
 
       try {
         const updated = await api.updateTask(code, patch);
-        setTasks((prev) =>
-          prev.map((item) => (item.code === code ? updated : item))
-        );
-        setAllTasksIndex((prev) =>
-          prev.map((item) => (item.code === code ? updated : item))
-        );
-        void loadTasksAndDigest(filtersRef.current);
-        if (isFilteredRef.current) {
-          void loadAllTasksIndex();
-        }
-        if (patch.projectId !== undefined) {
-          void loadProjects();
+        const compactUpdated = stripTaskDetail(updated);
+
+        commitAllTasks((prev) => {
+          if (compactUpdated.archivedAt) {
+            const extra = new Map<string, LocalDepState>([
+              [
+                compactUpdated.code.toUpperCase(),
+                {
+                  bucket: compactUpdated.bucket,
+                  archivedAt: compactUpdated.archivedAt,
+                },
+              ],
+            ]);
+            return recomputeTaskDependencies(
+              prev.filter((item) => item.code !== code),
+              { changedCodes: [compactUpdated.code], extraDepStates: extra }
+            );
+          }
+
+          const exists = prev.some((item) => item.code === code);
+          const replaced = exists
+            ? prev.map((item) => (item.code === code ? compactUpdated : item))
+            : [compactUpdated, ...prev];
+          return recomputeTaskDependencies(replaced, {
+            changedCodes: [compactUpdated.code],
+          });
+        });
+
+        lastRevisionRef.current = null;
+        if (patch.archived !== undefined) {
+          setArchiveRefreshSignal((n) => n + 1);
+          void syncWorkspace({ silent: true });
+        } else {
+          void probeAndSyncIfChanged({ reconcileLocal: true });
         }
         return updated;
       } catch (err) {
         if (isConflictError(err)) {
           const serverTask = err.details?.currentTask as Task | undefined;
           if (serverTask && serverTask.code === code) {
-            setTasks((prev) =>
-              prev.map((item) => (item.code === code ? serverTask : item))
-            );
-            setAllTasksIndex((prev) =>
-              prev.map((item) => (item.code === code ? serverTask : item))
-            );
+            const compactServer = stripTaskDetail(serverTask);
+            commitAllTasks((prev) => {
+              if (compactServer.archivedAt) {
+                const extra = new Map<string, LocalDepState>([
+                  [
+                    compactServer.code.toUpperCase(),
+                    {
+                      bucket: compactServer.bucket,
+                      archivedAt: compactServer.archivedAt,
+                    },
+                  ],
+                ]);
+                return recomputeTaskDependencies(
+                  prev.filter((item) => item.code !== code),
+                  { changedCodes: [compactServer.code], extraDepStates: extra }
+                );
+              }
+              return recomputeTaskDependencies(
+                prev.map((item) =>
+                  item.code === code ? compactServer : item
+                ),
+                { changedCodes: [compactServer.code] }
+              );
+            });
           } else {
-            void loadTasksAndDigest(filtersRef.current);
-            if (isFilteredRef.current) {
-              void loadAllTasksIndex();
-            }
+            void syncWorkspace({ silent: true });
           }
           if (opts?.rethrowConflict) {
             throw err;
@@ -632,40 +929,97 @@ export function useWorkspace(isAuthorized: boolean) {
           toast.error(translateCurrent("workspace.conflictToast"));
           return null;
         }
+
+        // Revert optimistic update on non-conflict failure
+        allTasksRef.current = prevTasks;
+        setAllTasks(prevTasks);
+        persistSnapshot(
+          rawProjectsRef.current,
+          prevTasks,
+          archivedCountRef.current
+        );
         if (!isUnauthorizedError(err)) {
           toast.error(
             getErrorMessage(err, translateCurrent("workspace.saveTaskError"))
           );
         }
-        void loadTasksAndDigest(filtersRef.current);
-        if (isFilteredRef.current) {
-          void loadAllTasksIndex();
-        }
+        void syncWorkspace({ silent: true });
         return null;
       }
     },
-    [loadAllTasksIndex, loadProjects, loadTasksAndDigest, toast]
+    [commitAllTasks, persistSnapshot, probeAndSyncIfChanged, syncWorkspace, toast]
   );
 
-  const syncTaskUpdatedAt = useCallback((code: string, updatedAt: string) => {
-    const upper = code.toUpperCase();
-    const apply = (list: Task[]) =>
-      list.map((item) =>
-        item.code.toUpperCase() === upper ? { ...item, updatedAt } : item
+  const syncTaskUpdatedAt = useCallback(
+    (code: string, updatedAt: string) => {
+      const upper = code.toUpperCase();
+      commitAllTasks((list) =>
+        list.map((item) =>
+          item.code.toUpperCase() === upper ? { ...item, updatedAt } : item
+        )
       );
-    setTasks(apply);
-    setAllTasksIndex(apply);
-  }, []);
+      lastRevisionRef.current = null;
+      void probeAndSyncIfChanged({ reconcileLocal: true });
+    },
+    [commitAllTasks, probeAndSyncIfChanged]
+  );
 
   const archiveTask = useCallback(
     async (code: string, archived: boolean): Promise<Task | null> => {
+      const prevTasks = allTasksRef.current;
+      const prevArchivedCount = archivedCountRef.current;
+
       if (archived) {
-        setTasks((prev) => prev.filter((item) => item.code !== code));
+        const target = prevTasks.find((item) => item.code === code);
+        const extra = new Map<string, LocalDepState>();
+        if (target) {
+          extra.set(code.toUpperCase(), {
+            bucket: target.bucket,
+            archivedAt: new Date().toISOString(),
+          });
+        }
+        const nextTasks = recomputeTaskDependencies(
+          prevTasks.filter((item) => item.code !== code),
+          { changedCodes: [code], extraDepStates: extra }
+        );
+        const nextArchived = prevArchivedCount + 1;
+        allTasksRef.current = nextTasks;
+        archivedCountRef.current = nextArchived;
+        setAllTasks(nextTasks);
+        setArchivedCount(nextArchived);
+        persistSnapshot(rawProjectsRef.current, nextTasks, nextArchived);
+      } else {
+        const nextArchived = Math.max(0, prevArchivedCount - 1);
+        archivedCountRef.current = nextArchived;
+        setArchivedCount(nextArchived);
+        persistSnapshot(rawProjectsRef.current, prevTasks, nextArchived);
       }
+
       try {
         const updated = await api.updateTask(code, { archived });
+        if (!archived) {
+          const compactRestored = stripTaskDetail(updated);
+          commitAllTasks((prev) => {
+            const exists = prev.some((item) => item.code === code);
+            const nextList = exists
+              ? prev.map((item) =>
+                  item.code === code ? compactRestored : item
+                )
+              : [compactRestored, ...prev];
+            return recomputeTaskDependencies(nextList, {
+              changedCodes: [compactRestored.code],
+            });
+          });
+        }
+        lastRevisionRef.current = null;
+        void syncWorkspace({ silent: true, bumpArchive: true });
         return updated;
       } catch (err) {
+        allTasksRef.current = prevTasks;
+        archivedCountRef.current = prevArchivedCount;
+        setAllTasks(prevTasks);
+        setArchivedCount(prevArchivedCount);
+        persistSnapshot(rawProjectsRef.current, prevTasks, prevArchivedCount);
         if (!isUnauthorizedError(err)) {
           toast.error(
             getErrorMessage(
@@ -676,45 +1030,78 @@ export function useWorkspace(isAuthorized: boolean) {
             )
           );
         }
+        void syncWorkspace({ silent: true, bumpArchive: true });
         return null;
-      } finally {
-        refreshAll();
       }
     },
-    [refreshAll, toast]
+    [commitAllTasks, persistSnapshot, syncWorkspace, toast]
   );
 
   const deleteTask = useCallback(
     async (code: string): Promise<boolean> => {
-      setTasks((prev) => prev.filter((item) => item.code !== code));
+      const prevTasks = allTasksRef.current;
+      const prevArchivedCount = archivedCountRef.current;
+      const wasInActive = prevTasks.some((item) => item.code === code);
+      const removedCodes = new Set([code.toUpperCase()]);
+      const nextTasks = recomputeTaskDependencies(
+        prevTasks.filter((item) => item.code !== code),
+        { removedCodes }
+      );
+      const nextArchived = wasInActive
+        ? prevArchivedCount
+        : Math.max(0, prevArchivedCount - 1);
+
+      allTasksRef.current = nextTasks;
+      archivedCountRef.current = nextArchived;
+      setAllTasks(nextTasks);
+      setArchivedCount(nextArchived);
+      persistSnapshot(rawProjectsRef.current, nextTasks, nextArchived);
+
       try {
         await api.deleteTask(code);
+        lastRevisionRef.current = null;
+        void syncWorkspace({ silent: true, bumpArchive: true });
         return true;
       } catch (err) {
+        allTasksRef.current = prevTasks;
+        archivedCountRef.current = prevArchivedCount;
+        setAllTasks(prevTasks);
+        setArchivedCount(prevArchivedCount);
+        persistSnapshot(rawProjectsRef.current, prevTasks, prevArchivedCount);
         if (!isUnauthorizedError(err)) {
           toast.error(
             getErrorMessage(err, translateCurrent("workspace.deleteTaskError"))
           );
         }
+        void syncWorkspace({ silent: true, bumpArchive: true });
         return false;
-      } finally {
-        refreshAll();
       }
     },
-    [refreshAll, toast]
+    [persistSnapshot, syncWorkspace, toast]
   );
 
   const resetForLogout = useCallback(() => {
+    syncEpochRef.current += 1;
+    syncAbortRef.current?.abort();
+    syncAbortRef.current = null;
+    syncInFlightRef.current = null;
+    syncPendingRef.current = null;
+    probeInFlightRef.current = null;
+    lastRevisionRef.current = null;
+    clearWorkspaceCache();
+
     selectedTaskCodeRef.current = null;
+    rawProjectsRef.current = [];
+    allTasksRef.current = [];
+    archivedCountRef.current = 0;
+
     setSelectedTaskCode(null);
     setSelectedTaskSeed(null);
     setFilters(EMPTY_FILTERS);
-    setProjects([]);
-    setTasks([]);
-    setAllTasksIndex([]);
+    setRawProjects([]);
+    setAllTasks([]);
     setArchivedCount(0);
-    setGlobalCounts({ total: 0, byProject: {} });
-    setDigest(null);
+    setSyncing(false);
     setLoading(true);
     if (typeof window !== "undefined") {
       const cleanUrl = `${window.location.pathname}${window.location.hash}`;
@@ -728,17 +1115,18 @@ export function useWorkspace(isAuthorized: boolean) {
   return {
     projects,
     projectsById,
-    tasks,
-    visibleTasks,
-    allTasks: allTasksIndex.length > 0 ? allTasksIndex : tasks,
+    tasks: filteredTasks,
+    visibleTasks: filteredTasks,
+    allTasks,
     archivedCount,
-    projectCounts: globalCounts.byProject,
+    projectCounts,
     sidebarTotalTaskCount,
     archiveRefreshSignal,
     availableTags,
     availableEpics,
     digest,
     loading,
+    syncing,
     setLoading,
 
     viewMode,

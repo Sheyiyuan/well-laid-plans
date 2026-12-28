@@ -806,8 +806,12 @@ export function createApp<E extends object = Record<string, unknown>>(
     return c.json({ ok: true });
   });
 
-  // Digest
+  // Digest (supports ?probe=1 for lightweight workspace change detection)
   app.get("/api/digest", async (c) => {
+    if (parseBoolParam(c.req.query("probe"))) {
+      const probe = await getService(c).getWorkspaceProbe();
+      return c.json({ probe });
+    }
     const filter: TaskFilter = {
       projectId: parseCsvParam(c.req.query("projectId")),
       tags: parseTagQuery(c),

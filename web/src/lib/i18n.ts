@@ -57,6 +57,8 @@ const zhMessages = {
   "topBar.viewTable": "数据表",
   "topBar.searchPlaceholder": "搜索",
   "topBar.clearSearch": "清除搜索",
+  "topBar.refresh": "刷新",
+  "topBar.refreshTooltip": "刷新 (R)",
   "topBar.newTask": "新建",
 
   // Sidebar
@@ -305,6 +307,8 @@ const enMessages: Record<MessageKey, string> = {
   "topBar.viewTable": "Table",
   "topBar.searchPlaceholder": "Search",
   "topBar.clearSearch": "Clear search",
+  "topBar.refresh": "Refresh",
+  "topBar.refreshTooltip": "Refresh (R)",
   "topBar.newTask": "New",
 
   // Sidebar

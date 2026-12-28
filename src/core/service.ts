@@ -53,6 +53,7 @@ import {
   type TaskSummary,
   type UpdateSettingsInput,
   type UpdateTaskInput,
+  type WorkspaceProbe,
 } from "./types.js";
 
 const AUTO_ARCHIVE_DAYS_KEY = "autoArchiveDays";
@@ -848,6 +849,85 @@ export class SlateService {
       : await this.loadAllHydratedTaskSummaries();
     const matched = filterTasks(allTasks, { ...filter, archived: "exclude" });
     return computeDigest(matched, new Date().toISOString());
+  }
+
+  async getWorkspaceProbe(): Promise<WorkspaceProbe> {
+    await this.runAutoArchive();
+    const [taskStatsRows, projectStatsRows, noteStatsRows] = await Promise.all([
+      this.db
+        .select({
+          totalTasks: sql<number>`COUNT(*)`,
+          activeTasks: sql<number>`COALESCE(SUM(CASE WHEN ${tasks.archivedAt} IS NULL THEN 1 ELSE 0 END), 0)`,
+          archivedTasks: sql<number>`COALESCE(SUM(CASE WHEN ${tasks.archivedAt} IS NOT NULL THEN 1 ELSE 0 END), 0)`,
+          maxTaskUpdatedAt: sql<string>`COALESCE(MAX(${tasks.updatedAt}), '')`,
+          maxActiveTaskUpdatedAt: sql<string>`COALESCE(MAX(CASE WHEN ${tasks.archivedAt} IS NULL THEN ${tasks.updatedAt} ELSE NULL END), '')`,
+          totalUpdatedSecSum: sql<number>`COALESCE(SUM(COALESCE(CAST(strftime('%s', ${tasks.updatedAt}) AS INTEGER), 0)), 0)`,
+          totalUpdatedMsSum: sql<number>`COALESCE(SUM(COALESCE(CAST(substr(${tasks.updatedAt}, 21, 3) AS INTEGER), 0)), 0)`,
+          activeUpdatedSecSum: sql<number>`COALESCE(SUM(CASE WHEN ${tasks.archivedAt} IS NULL THEN COALESCE(CAST(strftime('%s', ${tasks.updatedAt}) AS INTEGER), 0) ELSE 0 END), 0)`,
+          activeUpdatedMsSum: sql<number>`COALESCE(SUM(CASE WHEN ${tasks.archivedAt} IS NULL THEN COALESCE(CAST(substr(${tasks.updatedAt}, 21, 3) AS INTEGER), 0) ELSE 0 END), 0)`,
+        })
+        .from(tasks),
+      this.db
+        .select({
+          projectCount: sql<number>`COUNT(*)`,
+          maxProjectCreatedAt: sql<string>`COALESCE(MAX(${projects.createdAt}), '')`,
+          totalNextSeq: sql<number>`COALESCE(SUM(${projects.nextSeq}), 0)`,
+        })
+        .from(projects),
+      this.db
+        .select({
+          noteCount: sql<number>`COUNT(*)`,
+          maxNoteCreatedAt: sql<string>`COALESCE(MAX(${taskNotes.createdAt}), '')`,
+        })
+        .from(taskNotes),
+    ]);
+
+    const tRow = taskStatsRows[0];
+    const pRow = projectStatsRows[0];
+    const nRow = noteStatsRows[0];
+
+    const totalTasks = Number(tRow?.totalTasks ?? 0);
+    const activeTaskCount = Number(tRow?.activeTasks ?? 0);
+    const archivedCount = Number(tRow?.archivedTasks ?? 0);
+    const maxTaskUpdatedAt = String(tRow?.maxTaskUpdatedAt ?? "");
+    const maxActiveTaskUpdatedAt = String(tRow?.maxActiveTaskUpdatedAt ?? "");
+    const totalUpdatedSecSum = Number(tRow?.totalUpdatedSecSum ?? 0);
+    const totalUpdatedMsSum = Number(tRow?.totalUpdatedMsSum ?? 0);
+    const activeUpdatedSecSum = Number(tRow?.activeUpdatedSecSum ?? 0);
+    const activeUpdatedMsSum = Number(tRow?.activeUpdatedMsSum ?? 0);
+    const activeUpdatedChecksum = `${activeUpdatedSecSum}.${activeUpdatedMsSum}`;
+
+    const projectCount = Number(pRow?.projectCount ?? 0);
+    const maxProjectCreatedAt = String(pRow?.maxProjectCreatedAt ?? "");
+    const totalNextSeq = Number(pRow?.totalNextSeq ?? 0);
+
+    const noteCount = Number(nRow?.noteCount ?? 0);
+    const maxNoteCreatedAt = String(nRow?.maxNoteCreatedAt ?? "");
+
+    const revision = [
+      "v1",
+      totalTasks,
+      activeTaskCount,
+      archivedCount,
+      maxTaskUpdatedAt,
+      maxActiveTaskUpdatedAt,
+      `${totalUpdatedSecSum}.${totalUpdatedMsSum}`,
+      activeUpdatedChecksum,
+      projectCount,
+      maxProjectCreatedAt,
+      totalNextSeq,
+      noteCount,
+      maxNoteCreatedAt,
+    ].join("|");
+
+    return {
+      revision,
+      activeTaskCount,
+      archivedCount,
+      projectCount,
+      maxActiveTaskUpdatedAt,
+      activeUpdatedChecksum,
+    };
   }
 
   async listViews(): Promise<SavedView[]> {

@@ -139,6 +139,11 @@ export function TaskDetailSheet({
   const conflictRef = useRef(false);
   const patchQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pendingPatchesRef = useRef(0);
+  const noteBusyRef = useRef(false);
+  const bgReloadTargetRef = useRef<string | null>(null);
+  const handleNoteBusyChange = useCallback((busy: boolean) => {
+    noteBusyRef.current = busy;
+  }, []);
 
   const [detailTask, setDetailTask] = useState<Task | null>(
     initialTask ?? null
@@ -162,10 +167,21 @@ export function TaskDetailSheet({
   const [detailMd, setDetailMd] = useState("");
   const [descTab, setDescTab] = useState<"edit" | "preview">("preview");
 
+  const draftValuesRef = useRef({ title, epic, nextAction, detailMd });
+  draftValuesRef.current = { title, epic, nextAction, detailMd };
+
+  const listTask = useMemo(
+    () =>
+      taskCode
+        ? allTasks.find((item) => sameTaskCode(item.code, taskCode))
+        : undefined,
+    [taskCode, allTasks]
+  );
+
   // Merge list updates while preserving detailTask.detailMd and latest updatedAt
   const liveTask = useMemo(() => {
     if (!taskCode) return null;
-    const fromList = allTasks.find((item) => sameTaskCode(item.code, taskCode));
+    const fromList = listTask;
     if (detailTask && sameTaskCode(detailTask.code, taskCode)) {
       const mergedUpdatedAt =
         detailTask.updatedAt && fromList?.updatedAt
@@ -188,7 +204,7 @@ export function TaskDetailSheet({
         ? initialTask
         : null;
     return fromList ?? matchedInitial ?? null;
-  }, [taskCode, detailTask, allTasks, initialTask]);
+  }, [taskCode, detailTask, listTask, initialTask]);
 
   if (
     liveTask &&
@@ -203,6 +219,7 @@ export function TaskDetailSheet({
     const md = task.detailMd ?? task.description ?? "";
     dirtyFieldsRef.current.clear();
     latestUpdatedAtRef.current = task.updatedAt;
+    bgReloadTargetRef.current = null;
     conflictRef.current = false;
     patchQueueRef.current = Promise.resolve();
     pendingPatchesRef.current = 0;
@@ -231,6 +248,8 @@ export function TaskDetailSheet({
   useEffect(() => {
     if (!taskCode) {
       latestUpdatedAtRef.current = undefined;
+      bgReloadTargetRef.current = null;
+      noteBusyRef.current = false;
       conflictRef.current = false;
       patchQueueRef.current = Promise.resolve();
       pendingPatchesRef.current = 0;
@@ -247,6 +266,8 @@ export function TaskDetailSheet({
 
     let cancelled = false;
     dirtyFieldsRef.current.clear();
+    bgReloadTargetRef.current = null;
+    noteBusyRef.current = false;
     conflictRef.current = false;
     patchQueueRef.current = Promise.resolve();
     pendingPatchesRef.current = 0;
@@ -388,6 +409,71 @@ export function TaskDetailSheet({
       cancelled = true;
     };
   }, [taskCode, toast]);
+
+  // Silent background reload when workspace sync discovers a newer updatedAt for the open task.
+  // Never overwrites unsaved edits or an active note draft; lets optimistic concurrency handle conflicts.
+  const listUpdatedAt = listTask?.updatedAt;
+  useEffect(() => {
+    if (!taskCode || !detailLoaded || loading || reloadingLatest) return;
+    if (!listUpdatedAt || !latestUpdatedAtRef.current) return;
+    if (listUpdatedAt <= latestUpdatedAtRef.current) return;
+    if (bgReloadTargetRef.current === listUpdatedAt) return;
+    if (
+      dirtyFieldsRef.current.size > 0 ||
+      pendingPatchesRef.current > 0 ||
+      conflictRef.current ||
+      noteBusyRef.current
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    bgReloadTargetRef.current = listUpdatedAt;
+
+    api
+      .getTaskDetail(taskCode)
+      .then(({ task, notes: fetchedNotes }) => {
+        if (cancelled || !sameTaskCode(activeTaskCodeRef.current, taskCode)) {
+          return;
+        }
+        // Re-check guards in case the user started editing while the request was in flight
+        if (
+          dirtyFieldsRef.current.size > 0 ||
+          pendingPatchesRef.current > 0 ||
+          conflictRef.current ||
+          noteBusyRef.current
+        ) {
+          return;
+        }
+        const md = task.detailMd ?? task.description ?? "";
+        latestUpdatedAtRef.current = task.updatedAt;
+        setDetailTask(task);
+        setNotes(fetchedNotes);
+        setTitle(task.title);
+        setEpic(task.epic ?? "");
+        setNextAction(task.nextAction ?? "");
+        setDetailMd(md);
+        savedDraftRef.current = {
+          code: task.code,
+          title: task.title,
+          epic: task.epic ?? null,
+          nextAction: (task.nextAction ?? "").trim(),
+          detailMd: md,
+        };
+      })
+      .catch(() => {
+        // Silent background refresh failure; keep current view intact
+      })
+      .finally(() => {
+        if (bgReloadTargetRef.current === listUpdatedAt) {
+          bgReloadTargetRef.current = null;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [taskCode, listUpdatedAt, detailLoaded, loading, reloadingLatest]);
 
   function getBaselineDraft(): SavedDraft | null {
     if (!liveTask) return null;
@@ -536,12 +622,21 @@ export function TaskDetailSheet({
                 savedDraftRef.current.title === patch.title
               ) {
                 savedDraftRef.current.title = updated.title;
+                if (draftValuesRef.current.title.trim() === updated.title) {
+                  dirtyFieldsRef.current.delete("title");
+                }
               }
               if (
                 patch.epic !== undefined &&
                 savedDraftRef.current.epic === patch.epic
               ) {
                 savedDraftRef.current.epic = updated.epic ?? null;
+                if (
+                  (draftValuesRef.current.epic.trim() || null) ===
+                  (updated.epic ?? null)
+                ) {
+                  dirtyFieldsRef.current.delete("epic");
+                }
               }
               if (
                 patch.nextAction !== undefined &&
@@ -550,13 +645,22 @@ export function TaskDetailSheet({
                 savedDraftRef.current.nextAction = (
                   updated.nextAction ?? ""
                 ).trim();
+                if (
+                  draftValuesRef.current.nextAction.trim() ===
+                  (updated.nextAction ?? "").trim()
+                ) {
+                  dirtyFieldsRef.current.delete("nextAction");
+                }
               }
               if (
                 patch.detailMd !== undefined &&
                 savedDraftRef.current.detailMd === patch.detailMd
               ) {
-                savedDraftRef.current.detailMd =
-                  updated.detailMd ?? updated.description ?? "";
+                const updatedMd = updated.detailMd ?? updated.description ?? "";
+                savedDraftRef.current.detailMd = updatedMd;
+                if (draftValuesRef.current.detailMd === updatedMd) {
+                  dirtyFieldsRef.current.delete("detailMd");
+                }
               }
             }
           }
@@ -634,10 +738,13 @@ export function TaskDetailSheet({
     const trimmed = title.trim();
     if (!trimmed) {
       setTitle(saved.title);
+      dirtyFieldsRef.current.delete("title");
       return;
     }
     if (trimmed !== saved.title) {
       void patchField({ title: trimmed });
+    } else {
+      dirtyFieldsRef.current.delete("title");
     }
   }
 
@@ -647,6 +754,8 @@ export function TaskDetailSheet({
     const next = epic.trim() || null;
     if (saved.epic !== next) {
       void patchField({ epic: next });
+    } else {
+      dirtyFieldsRef.current.delete("epic");
     }
   }
 
@@ -656,6 +765,8 @@ export function TaskDetailSheet({
     const next = nextAction.trim();
     if (saved.nextAction !== next) {
       void patchField({ nextAction: next });
+    } else {
+      dirtyFieldsRef.current.delete("nextAction");
     }
   }
 
@@ -665,6 +776,8 @@ export function TaskDetailSheet({
     if (!liveTask || !saved) return;
     if (saved.detailMd !== detailMd) {
       void patchField({ detailMd });
+    } else {
+      dirtyFieldsRef.current.delete("detailMd");
     }
   }
 
@@ -1233,7 +1346,11 @@ export function TaskDetailSheet({
             </div>
 
             {/* Bottom Note Composer */}
-            <TaskNoteComposer key={liveTask.code} onAddNote={handleAddNote} />
+            <TaskNoteComposer
+              key={liveTask.code}
+              onAddNote={handleAddNote}
+              onBusyChange={handleNoteBusyChange}
+            />
           </div>
         ) : (
           taskCode && (

@@ -12,6 +12,7 @@ import type {
   TaskNote,
   TasksResponse,
   UpdateTaskInput,
+  WorkspaceProbe,
 } from "./types";
 
 type UnauthorizedListener = () => void;
@@ -252,8 +253,10 @@ function buildQueryParams(
 }
 
 export const api = {
-  async getProjects(): Promise<Project[]> {
-    const res = await request<{ projects: Project[] }>("/api/projects");
+  async getProjects(signal?: AbortSignal): Promise<Project[]> {
+    const res = await request<{ projects: Project[] }>("/api/projects", {
+      signal,
+    });
     return res.projects ?? [];
   },
 
@@ -391,6 +394,39 @@ export const api = {
       recommended: res.digest.recommended
         ? normalizeTask(res.digest.recommended)
         : null,
+    };
+  },
+
+  async getSyncProbe(signal?: AbortSignal): Promise<WorkspaceProbe> {
+    const res = await request<{ probe?: WorkspaceProbe; digest?: Digest }>(
+      "/api/digest?probe=1",
+      { signal }
+    );
+    if (res.probe && typeof res.probe.revision === "string") {
+      return res.probe;
+    }
+    // Fallback for older servers that do not recognize ?probe=1
+    const digest = res.digest;
+    const fallbackRevision = digest
+      ? [
+          "digest",
+          digest.total,
+          digest.blockedCount,
+          digest.counts.in_progress,
+          digest.counts.ready,
+          digest.counts.watch,
+          digest.counts.needs_decision,
+          digest.counts.done,
+          digest.recommended?.code ?? "",
+          digest.recommended?.updatedAt ?? "",
+        ].join("|")
+      : "";
+    return {
+      revision: fallbackRevision,
+      activeTaskCount: digest?.total ?? 0,
+      archivedCount: -1,
+      projectCount: -1,
+      maxActiveTaskUpdatedAt: "",
     };
   },
 
