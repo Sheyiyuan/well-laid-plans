@@ -443,6 +443,71 @@
   animation: slate-pop-in 120ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
+@keyframes wlp-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes wlp-point-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.86);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes wlp-point-exit {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+}
+
+.wlp-fade-in {
+  animation: wlp-fade-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.wlp-fade-in-fast {
+  animation: wlp-fade-in 150ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.wlp-point-enter {
+  animation: wlp-point-enter 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.wlp-point-exit {
+  animation: wlp-point-exit 150ms ease-out forwards;
+}
+
+.wlp-height-transition {
+  transition: height 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  will-change: height;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wlp-fade-in,
+  .wlp-fade-in-fast,
+  .wlp-point-enter,
+  .wlp-point-exit {
+    animation: none;
+  }
+
+  .wlp-height-transition {
+    transition: none;
+  }
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;

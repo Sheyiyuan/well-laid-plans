@@ -252,7 +252,10 @@ function AppShell() {
         />
 
         {workspace.viewMode === "matrix" ? (
-          <main className="flex min-h-0 flex-1 flex-col">
+          <main
+            key="view-matrix"
+            className="wlp-fade-in flex min-h-0 flex-1 flex-col"
+          >
             {workspace.loading && workspace.tasks.length === 0 ? (
               <div className="flex-1 bg-surface" />
             ) : (
@@ -269,7 +272,10 @@ function AppShell() {
             )}
           </main>
         ) : (
-          <main className="flex-1 px-3 pb-[calc(2.5rem+env(safe-area-inset-bottom))] sm:px-6">
+          <main
+            key="view-table"
+            className="wlp-fade-in flex-1 px-3 pb-[calc(2.5rem+env(safe-area-inset-bottom))] sm:px-6"
+          >
             {workspace.loading && workspace.tasks.length === 0 ? (
               <div className="mt-4 space-y-2">
                 <div className="h-9 rounded-md bg-surface-secondary animate-pulse" />
@@ -282,6 +288,7 @@ function AppShell() {
                 allTasks={workspace.allTasks}
                 projectsById={workspace.projectsById}
                 groupByEpic={workspace.groupByEpic}
+                transitionKey={workspace.filters.projectId ?? "all"}
                 onSelectTask={workspace.openTask}
                 onPatchTask={(code, patch) =>
                   void workspace.patchTask(code, patch)

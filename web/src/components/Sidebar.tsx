@@ -1,7 +1,6 @@
-import { useEffect, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Archive,
-  ChevronDown,
   ChevronRight,
   Hash,
   Layers2,
@@ -89,6 +88,64 @@ interface SidebarProps {
   layout: SidebarLayout;
 }
 
+function SmoothHeight({
+  open,
+  contentKey,
+  children,
+}: {
+  open: boolean;
+  contentKey: string;
+  children: ReactNode;
+}) {
+  const innerRef = useRef<HTMLDivElement | null>(null);
+  const [height, setHeight] = useState<number | "auto">(open ? "auto" : 0);
+  const initializedRef = useRef(false);
+
+  useLayoutEffect(() => {
+    const el = innerRef.current;
+    if (!el) return;
+
+    const measure = () => {
+      setHeight(open ? el.scrollHeight : 0);
+    };
+
+    measure();
+
+    let rafId: number | null = null;
+    if (!initializedRef.current) {
+      rafId = window.requestAnimationFrame(() => {
+        initializedRef.current = true;
+      });
+    }
+
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        if (rafId !== null) window.cancelAnimationFrame(rafId);
+      };
+    }
+
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [open, contentKey]);
+
+  return (
+    <div
+      style={{ height: height === "auto" ? "auto" : `${height}px` }}
+      aria-hidden={!open}
+      className={cn(
+        "overflow-hidden",
+        initializedRef.current && "wlp-height-transition"
+      )}
+    >
+      <div ref={innerRef}>{children}</div>
+    </div>
+  );
+}
+
 export function Sidebar({ data, filters, actions, layout }: SidebarProps) {
   const confirm = useConfirm();
   const { locale, t } = useI18n();
@@ -120,6 +177,9 @@ export function Sidebar({ data, filters, actions, layout }: SidebarProps) {
     needs_decision: 0,
     done: 0,
   };
+  const projectTransitionKey = filters.state.projectId ?? "all";
+  const epicsContentKey = `${projectTransitionKey}:${data.availableEpics.map((e) => e.name).join("\u0000")}`;
+  const tagsContentKey = `${projectTransitionKey}:${data.availableTags.map((tag) => tag.name).join("\u0000")}`;
 
   function renderContent(isMobile: boolean) {
     const manageOpen = isMobile ? manageOpenMobile : manageOpenDesktop;
@@ -309,7 +369,7 @@ export function Sidebar({ data, filters, actions, layout }: SidebarProps) {
               <span className="text-[11px] font-medium text-fg-muted">
                 {t("sidebar.status")}
               </span>
-              {filters.hasActive && data.availableTags.length === 0 && (
+              {filters.hasActive && (
                 <button
                   type="button"
                   onClick={() => {
@@ -358,149 +418,160 @@ export function Sidebar({ data, filters, actions, layout }: SidebarProps) {
             </div>
           </div>
 
-          {/* 3. Epics (collapsible) */}
-          {data.availableEpics.length > 0 && (
-            <div>
-              <div className="flex items-center justify-between px-2 pb-1">
-                <button
-                  type="button"
-                  onClick={() => setEpicsExpanded((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
-                >
-                  {epicsExpanded ? (
-                    <ChevronDown className="h-3 w-3" />
-                  ) : (
-                    <ChevronRight className="h-3 w-3" />
+          {/* 3. Epics (collapsible, smooth height + fade on project switch) */}
+          <div>
+            <div className="flex items-center justify-between px-2 pb-1">
+              <button
+                type="button"
+                onClick={() => setEpicsExpanded((v) => !v)}
+                aria-expanded={epicsExpanded}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
+              >
+                <ChevronRight
+                  className={cn(
+                    "h-3 w-3 transition-transform duration-150",
+                    epicsExpanded && data.availableEpics.length > 0 && "rotate-90",
+                    data.availableEpics.length === 0 && "opacity-40"
                   )}
-                  <span>{t("sidebar.epics")}</span>
-                </button>
-
-                {filters.viewMode === "table" && (
-                  <Tooltip>
-                    <TooltipTrigger asChild>
-                      <button
-                        type="button"
-                        onClick={actions.onToggleGroupByEpic}
-                        aria-label={t("sidebar.groupByEpic")}
-                        aria-pressed={filters.groupByEpic}
-                        className={cn(
-                          "inline-flex h-5 w-5 items-center justify-center rounded transition-colors cursor-pointer",
-                          filters.groupByEpic
-                            ? "bg-surface-hover text-fg"
-                            : "text-fg-muted hover:bg-surface-hover hover:text-fg"
-                        )}
-                      >
-                        <Layers2 className="h-3 w-3" />
-                      </button>
-                    </TooltipTrigger>
-                    <TooltipContent>{t("sidebar.groupByEpic")}</TooltipContent>
-                  </Tooltip>
+                />
+                <span>{t("sidebar.epics")}</span>
+                {data.availableEpics.length === 0 && (
+                  <span className="font-mono text-[10px] text-fg-subtle tabular-nums">
+                    0
+                  </span>
                 )}
-              </div>
+              </button>
 
-              {epicsExpanded && (
-                <div className="space-y-0.5">
-                  {data.availableEpics.map((epic) => {
-                    const active = filters.state.epic === epic.name;
-                    return (
-                      <button
-                        key={epic.name}
-                        type="button"
-                        onClick={() => {
-                          actions.onToggleEpic(epic.name);
-                          closeIfMobile();
-                        }}
-                        className={cn(
-                          "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
-                          active
-                            ? "bg-surface-hover text-fg"
-                            : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
-                        )}
-                      >
-                        <span className="truncate">{epic.name}</span>
-                        <span className="font-mono text-[10.5px] text-fg-muted tabular-nums shrink-0">
-                          {epic.done}/{epic.total}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
+              {filters.viewMode === "table" && (
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      onClick={actions.onToggleGroupByEpic}
+                      aria-label={t("sidebar.groupByEpic")}
+                      aria-pressed={filters.groupByEpic}
+                      className={cn(
+                        "inline-flex h-5 w-5 items-center justify-center rounded transition-colors cursor-pointer",
+                        filters.groupByEpic
+                          ? "bg-surface-hover text-fg"
+                          : "text-fg-muted hover:bg-surface-hover hover:text-fg"
+                      )}
+                    >
+                      <Layers2 className="h-3 w-3" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>{t("sidebar.groupByEpic")}</TooltipContent>
+                </Tooltip>
               )}
             </div>
-          )}
 
-          {/* 4. Tags (collapsible, vertical multi-select with zero shift) */}
-          {data.availableTags.length > 0 && (
-            <div>
-              <div className="flex items-center justify-between px-2 pb-1">
-                <button
-                  type="button"
-                  onClick={() => setTagsExpanded((v) => !v)}
-                  className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
-                >
-                  {tagsExpanded ? (
-                    <ChevronDown className="h-3 w-3" />
-                  ) : (
-                    <ChevronRight className="h-3 w-3" />
-                  )}
-                  <span>{t("sidebar.tags")}</span>
-                </button>
-
-                {filters.hasActive && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      actions.onClearFilters();
-                      closeIfMobile();
-                    }}
-                    className="text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
-                  >
-                    {t("common.clear")}
-                  </button>
-                )}
+            <SmoothHeight
+              open={epicsExpanded && data.availableEpics.length > 0}
+              contentKey={epicsContentKey}
+            >
+              <div
+                key={projectTransitionKey}
+                className="space-y-0.5 wlp-fade-in-fast"
+              >
+                {data.availableEpics.map((epic) => {
+                  const active = filters.state.epic === epic.name;
+                  return (
+                    <button
+                      key={epic.name}
+                      type="button"
+                      onClick={() => {
+                        actions.onToggleEpic(epic.name);
+                        closeIfMobile();
+                      }}
+                      className={cn(
+                        "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
+                        active
+                          ? "bg-surface-hover text-fg"
+                          : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
+                      )}
+                    >
+                      <span className="truncate">{epic.name}</span>
+                      <span className="font-mono text-[10.5px] text-fg-muted tabular-nums shrink-0">
+                        {epic.done}/{epic.total}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
+            </SmoothHeight>
+          </div>
 
-              {tagsExpanded && (
-                <div className="space-y-0.5">
-                  {data.availableTags.map((tag) => {
-                    const selected = filters.state.tags.includes(tag.name);
-                    return (
-                      <button
-                        key={tag.name}
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => {
-                          actions.onToggleTag(tag.name);
-                          closeIfMobile();
-                        }}
-                        className={cn(
-                          "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
-                          selected
-                            ? "bg-surface-hover text-fg"
-                            : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
-                        )}
-                      >
-                        <span className="flex min-w-0 items-center gap-2">
-                          <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                            <Hash
-                              className={cn(
-                                "h-3 w-3 transition-colors",
-                                selected ? "text-primary" : "text-fg-subtle"
-                              )}
-                            />
-                          </span>
-                          <span className="truncate">{tag.name}</span>
-                        </span>
-                        <span className="font-mono text-[10.5px] text-fg-muted tabular-nums shrink-0">
-                          {tag.count}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
+          {/* 4. Tags (collapsible, smooth height + fade on project switch) */}
+          <div>
+            <div className="flex items-center justify-between px-2 pb-1">
+              <button
+                type="button"
+                onClick={() => setTagsExpanded((v) => !v)}
+                aria-expanded={tagsExpanded}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-fg-muted hover:text-fg transition-colors cursor-pointer"
+              >
+                <ChevronRight
+                  className={cn(
+                    "h-3 w-3 transition-transform duration-150",
+                    tagsExpanded && data.availableTags.length > 0 && "rotate-90",
+                    data.availableTags.length === 0 && "opacity-40"
+                  )}
+                />
+                <span>{t("sidebar.tags")}</span>
+                {data.availableTags.length === 0 && (
+                  <span className="font-mono text-[10px] text-fg-subtle tabular-nums">
+                    0
+                  </span>
+                )}
+              </button>
             </div>
-          )}
+
+            <SmoothHeight
+              open={tagsExpanded && data.availableTags.length > 0}
+              contentKey={tagsContentKey}
+            >
+              <div
+                key={projectTransitionKey}
+                className="space-y-0.5 wlp-fade-in-fast"
+              >
+                {data.availableTags.map((tag) => {
+                  const selected = filters.state.tags.includes(tag.name);
+                  return (
+                    <button
+                      key={tag.name}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => {
+                        actions.onToggleTag(tag.name);
+                        closeIfMobile();
+                      }}
+                      className={cn(
+                        "flex h-7.5 w-full items-center justify-between gap-2 rounded-md px-2 text-[12.5px] font-medium transition-colors duration-100 cursor-pointer",
+                        selected
+                          ? "bg-surface-hover text-fg"
+                          : "text-fg-secondary hover:bg-surface-hover/70 hover:text-fg"
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                          <Hash
+                            className={cn(
+                              "h-3 w-3 transition-colors",
+                              selected ? "text-primary" : "text-fg-subtle"
+                            )}
+                          />
+                        </span>
+                        <span className="truncate">{tag.name}</span>
+                      </span>
+                      <span className="font-mono text-[10.5px] text-fg-muted tabular-nums shrink-0">
+                        {tag.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </SmoothHeight>
+          </div>
         </div>
 
         {/* Fixed Archive Entry above Account Bar */}

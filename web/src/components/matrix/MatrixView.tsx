@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { StatusDock } from "@/components/StatusDock";
 import { StatusGlyph } from "@/components/TaskIcons";
 import {
@@ -32,6 +39,7 @@ import {
   URGENCY_RANK,
   xPctToUrgency,
   yPctToPriority,
+  type OverflowCluster,
   type PlottedPoint,
 } from "./layout";
 import { MatrixHoverCard } from "./MatrixHoverCard";
@@ -63,6 +71,19 @@ interface DragState {
   moved: boolean;
   overDockBucket: Bucket | null;
 }
+
+interface ExitingPointItem {
+  point: PlottedPoint;
+  token: number;
+}
+
+interface ExitingOverflowItem {
+  cluster: OverflowCluster;
+  token: number;
+}
+
+const POINT_EXIT_MS = 170;
+const POINT_ENTER_MS = 200;
 
 export function MatrixView({
   tasks,
@@ -100,6 +121,23 @@ export function MatrixView({
     | null
   >(null);
   const [dragState, setDragState] = useState<DragState | null>(null);
+  const [exitingPoints, setExitingPoints] = useState<ExitingPointItem[]>([]);
+  const [enteringCodes, setEnteringCodes] = useState<Map<string, number>>(
+    () => new Map()
+  );
+  const [exitingOverflows, setExitingOverflows] = useState<
+    ExitingOverflowItem[]
+  >([]);
+  const [enteringOverflowKeys, setEnteringOverflowKeys] = useState<
+    Map<string, number>
+  >(() => new Map());
+
+  const isDraggingRef = useRef(false);
+  isDraggingRef.current = Boolean(dragState);
+  const prevPointsRef = useRef<PlottedPoint[] | null>(null);
+  const prevOverflowsRef = useRef<OverflowCluster[] | null>(null);
+  const transitionTokenRef = useRef(0);
+  const transitionTimersRef = useRef<Set<number>>(new Set());
 
   // Clear selectedCode when TaskDetailSheet closes so hover cards do not linger
   const prevActiveTaskRef = useRef<string | null | undefined>(activeTaskCode);
@@ -112,9 +150,14 @@ export function MatrixView({
   }, [activeTaskCode]);
 
   useEffect(() => {
+    const timers = transitionTimersRef.current;
     return () => {
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
+      for (const timerId of timers) {
+        window.clearTimeout(timerId);
+      }
+      timers.clear();
     };
   }, []);
 
@@ -173,6 +216,193 @@ export function MatrixView({
     for (const p of points) map.set(p.task.code, p);
     return map;
   }, [points]);
+
+  const overflowsByKey = useMemo(() => {
+    const map = new Map<string, OverflowCluster>();
+    for (const c of overflows) map.set(c.key, c);
+    return map;
+  }, [overflows]);
+
+  useLayoutEffect(() => {
+    const prevPoints = prevPointsRef.current;
+    const prevOverflows = prevOverflowsRef.current;
+    prevPointsRef.current = points;
+    prevOverflowsRef.current = overflows;
+
+    if (prevPoints === null || prevOverflows === null) {
+      return;
+    }
+
+    if (isDraggingRef.current) {
+      setExitingPoints([]);
+      setEnteringCodes(new Map());
+      setExitingOverflows([]);
+      setEnteringOverflowKeys(new Map());
+      return;
+    }
+
+    const prevPointMap = new Map<string, PlottedPoint>();
+    for (const p of prevPoints) prevPointMap.set(p.task.code, p);
+    const nextPointMap = new Map<string, PlottedPoint>();
+    for (const p of points) nextPointMap.set(p.task.code, p);
+
+    const removedPoints: PlottedPoint[] = [];
+    for (const p of prevPoints) {
+      if (!nextPointMap.has(p.task.code)) {
+        removedPoints.push(p);
+      }
+    }
+    const addedPointCodes: string[] = [];
+    for (const p of points) {
+      if (!prevPointMap.has(p.task.code)) {
+        addedPointCodes.push(p.task.code);
+      }
+    }
+
+    const prevOverflowMap = new Map<string, OverflowCluster>();
+    for (const c of prevOverflows) prevOverflowMap.set(c.key, c);
+    const nextOverflowMap = new Map<string, OverflowCluster>();
+    for (const c of overflows) nextOverflowMap.set(c.key, c);
+
+    const removedOverflows: OverflowCluster[] = [];
+    for (const c of prevOverflows) {
+      if (!nextOverflowMap.has(c.key)) {
+        removedOverflows.push(c);
+      }
+    }
+    const addedOverflowKeys: string[] = [];
+    for (const c of overflows) {
+      if (!prevOverflowMap.has(c.key)) {
+        addedOverflowKeys.push(c.key);
+      }
+    }
+
+    const token = ++transitionTokenRef.current;
+
+    if (removedPoints.length > 0) {
+      setExitingPoints((curr) => {
+        const merged = new Map<string, ExitingPointItem>();
+        for (const item of curr) {
+          if (!nextPointMap.has(item.point.task.code)) {
+            merged.set(item.point.task.code, item);
+          }
+        }
+        for (const point of removedPoints) {
+          merged.set(point.task.code, { point, token });
+        }
+        return Array.from(merged.values());
+      });
+      const timerId = window.setTimeout(() => {
+        transitionTimersRef.current.delete(timerId);
+        setExitingPoints((curr) => curr.filter((item) => item.token !== token));
+      }, POINT_EXIT_MS);
+      transitionTimersRef.current.add(timerId);
+    } else {
+      setExitingPoints((curr) => {
+        const filtered = curr.filter(
+          (item) => !nextPointMap.has(item.point.task.code)
+        );
+        return filtered.length === curr.length ? curr : filtered;
+      });
+    }
+
+    if (addedPointCodes.length > 0) {
+      setEnteringCodes((curr) => {
+        const next = new Map(curr);
+        for (const code of addedPointCodes) {
+          next.set(code, token);
+        }
+        return next;
+      });
+      const timerId = window.setTimeout(() => {
+        transitionTimersRef.current.delete(timerId);
+        setEnteringCodes((curr) => {
+          let changed = false;
+          const next = new Map(curr);
+          for (const [code, entryToken] of curr) {
+            if (entryToken === token) {
+              next.delete(code);
+              changed = true;
+            }
+          }
+          return changed ? next : curr;
+        });
+      }, POINT_ENTER_MS);
+      transitionTimersRef.current.add(timerId);
+    }
+
+    if (removedOverflows.length > 0) {
+      setExitingOverflows((curr) => {
+        const merged = new Map<string, ExitingOverflowItem>();
+        for (const item of curr) {
+          if (!nextOverflowMap.has(item.cluster.key)) {
+            merged.set(item.cluster.key, item);
+          }
+        }
+        for (const cluster of removedOverflows) {
+          merged.set(cluster.key, { cluster, token });
+        }
+        return Array.from(merged.values());
+      });
+      const timerId = window.setTimeout(() => {
+        transitionTimersRef.current.delete(timerId);
+        setExitingOverflows((curr) =>
+          curr.filter((item) => item.token !== token)
+        );
+      }, POINT_EXIT_MS);
+      transitionTimersRef.current.add(timerId);
+    } else {
+      setExitingOverflows((curr) => {
+        const filtered = curr.filter(
+          (item) => !nextOverflowMap.has(item.cluster.key)
+        );
+        return filtered.length === curr.length ? curr : filtered;
+      });
+    }
+
+    if (addedOverflowKeys.length > 0) {
+      setEnteringOverflowKeys((curr) => {
+        const next = new Map(curr);
+        for (const key of addedOverflowKeys) {
+          next.set(key, token);
+        }
+        return next;
+      });
+      const timerId = window.setTimeout(() => {
+        transitionTimersRef.current.delete(timerId);
+        setEnteringOverflowKeys((curr) => {
+          let changed = false;
+          const next = new Map(curr);
+          for (const [key, entryToken] of curr) {
+            if (entryToken === token) {
+              next.delete(key);
+              changed = true;
+            }
+          }
+          return changed ? next : curr;
+        });
+      }, POINT_ENTER_MS);
+      transitionTimersRef.current.add(timerId);
+    }
+  }, [points, overflows]);
+
+  const visibleExitingPoints = useMemo(
+    () =>
+      dragState
+        ? []
+        : exitingPoints.filter((item) => !pointsByCode.has(item.point.task.code)),
+    [dragState, exitingPoints, pointsByCode]
+  );
+
+  const visibleExitingOverflows = useMemo(
+    () =>
+      dragState
+        ? []
+        : exitingOverflows.filter(
+            (item) => !overflowsByKey.has(item.cluster.key)
+          ),
+    [dragState, exitingOverflows, overflowsByKey]
+  );
 
   // Keep selectedCode valid if filtered out
   useEffect(() => {
@@ -507,6 +737,91 @@ export function MatrixView({
             {t("matrix.axisUrgency")}
           </span>
 
+          {/* Exiting Scatter Points & Overflow Pills (non-interactive fade-out layer) */}
+          {(visibleExitingPoints.length > 0 ||
+            visibleExitingOverflows.length > 0) && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-0 z-10 select-none"
+            >
+              {visibleExitingPoints.map(({ point }) => {
+                const { task } = point;
+                const isDone = task.bucket === "done";
+                const colorClass = isDone
+                  ? "text-fg-subtle"
+                  : (TYPE_GLYPH_COLOR[task.type] ?? "text-fg-muted");
+                const isDimmed =
+                  (highlightedBuckets.size > 0 &&
+                    !highlightedBuckets.has(task.bucket)) ||
+                  (highlightedTypes.size > 0 &&
+                    !highlightedTypes.has(task.type));
+
+                return (
+                  <div
+                    key={`exit-point-${task.code}`}
+                    style={{ left: `${point.x}%`, top: `${point.y}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2"
+                  >
+                    <div className="wlp-point-exit">
+                      <span
+                        className={cn(
+                          "relative flex h-6 w-6 items-center justify-center rounded-full",
+                          isDimmed
+                            ? "opacity-20"
+                            : isDone
+                              ? "opacity-45"
+                              : "opacity-100"
+                        )}
+                      >
+                        <StatusGlyph
+                          bucket={task.bucket}
+                          size={11}
+                          colorClass={colorClass}
+                          className={cn(
+                            (task.bucket === "ready" ||
+                              task.bucket === "watch") &&
+                              "bg-surface"
+                          )}
+                        />
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {visibleExitingOverflows.map(({ cluster }) => {
+                const hasMatchingTask =
+                  (highlightedBuckets.size === 0 ||
+                    cluster.tasks.some((item) =>
+                      highlightedBuckets.has(item.bucket)
+                    )) &&
+                  (highlightedTypes.size === 0 ||
+                    cluster.tasks.some((item) =>
+                      highlightedTypes.has(item.type)
+                    ));
+
+                return (
+                  <div
+                    key={`exit-overflow-${cluster.key}`}
+                    style={{ left: `${cluster.x}%`, top: `${cluster.y}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2"
+                  >
+                    <div className="wlp-point-exit">
+                      <span
+                        className={cn(
+                          "inline-flex h-5 min-w-6 items-center justify-center rounded-full border border-line-strong bg-surface-elevated px-1.5 font-mono text-[10px] font-medium text-fg-secondary shadow-[var(--wlp-shadow-xs)] tabular-nums",
+                          !hasMatchingTask && "opacity-25"
+                        )}
+                      >
+                        +{cluster.overflowCount}
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
           {/* Scatter Points (Shape = Status, Color = Type) */}
           {points.map((point) => {
             const { task } = point;
@@ -518,6 +833,7 @@ export function MatrixView({
             const isSelected = selectedCode === task.code;
             const isActive = isDragging || isHovered || isSelected;
             const showDragPill = isDragging;
+            const isEntering = !dragState && enteringCodes.has(task.code);
             const displayBucket =
               isDragging && dragState.overDockBucket
                 ? dragState.overDockBucket
@@ -547,10 +863,10 @@ export function MatrixView({
                   isDragging
                     ? "z-40"
                     : isHovered
-                      ? "z-30 transition-all duration-200"
+                      ? "z-30 transition-[left,top] duration-200"
                       : isSelected
-                        ? "z-20 transition-all duration-200"
-                        : "z-10 transition-all duration-300 ease-out"
+                        ? "z-20 transition-[left,top] duration-200"
+                        : "z-10 transition-[left,top] duration-300 ease-out"
                 )}
               >
                 {/* Live Drag Pill */}
@@ -564,70 +880,78 @@ export function MatrixView({
                   </div>
                 )}
 
-                <button
-                  type="button"
-                  aria-label={`${task.code} ${task.title}`}
-                  onClick={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => handlePointPointerDown(point, e)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
+                <div className={isEntering ? "wlp-point-enter" : undefined}>
+                  <button
+                    type="button"
+                    aria-label={`${task.code} ${task.title}`}
+                    onClick={(e) => e.stopPropagation()}
+                    onPointerDown={(e) => handlePointPointerDown(point, e)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setSelectedCode(task.code);
+                        onSelectTask(task);
+                      }
+                    }}
+                    onFocus={() => setHoveredCode(task.code)}
+                    onBlur={() =>
+                      setHoveredCode((curr) =>
+                        curr === task.code ? null : curr
+                      )
+                    }
+                    onMouseEnter={() => setHoveredCode(task.code)}
+                    onMouseLeave={() =>
+                      setHoveredCode((curr) =>
+                        curr === task.code ? null : curr
+                      )
+                    }
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      onSelectTask(task);
+                    }}
+                    onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      setSelectedCode(task.code);
-                      onSelectTask(task);
-                    }
-                  }}
-                  onFocus={() => setHoveredCode(task.code)}
-                  onBlur={() =>
-                    setHoveredCode((curr) => (curr === task.code ? null : curr))
-                  }
-                  onMouseEnter={() => setHoveredCode(task.code)}
-                  onMouseLeave={() =>
-                    setHoveredCode((curr) => (curr === task.code ? null : curr))
-                  }
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    onSelectTask(task);
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setListSelection({
-                      kind: "quadrant",
-                      quadrant: point.quadrant,
-                    });
-                  }}
-                  className={cn(
-                    "relative flex h-6 w-6 touch-none items-center justify-center rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted cursor-grab active:cursor-grabbing transition-opacity duration-200",
-                    isDimmed
-                      ? "opacity-20"
-                      : isDone && !isActive
-                        ? "opacity-45"
-                        : "opacity-100"
-                  )}
-                >
-                  <StatusGlyph
-                    bucket={displayBucket}
-                    size={11}
-                    colorClass={colorClass}
-                    style={
-                      activeShadow ? { boxShadow: activeShadow } : undefined
-                    }
+                      setListSelection({
+                        kind: "quadrant",
+                        quadrant: point.quadrant,
+                      });
+                    }}
                     className={cn(
-                      "transition-transform duration-200",
-                      (displayBucket === "ready" ||
-                        displayBucket === "watch") &&
-                        "bg-surface",
-                      isActive && "scale-135"
+                      "relative flex h-6 w-6 touch-none items-center justify-center rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted cursor-grab active:cursor-grabbing transition-opacity duration-200",
+                      isDimmed
+                        ? "opacity-20"
+                        : isDone && !isActive
+                          ? "opacity-45"
+                          : "opacity-100"
                     )}
-                  />
-                </button>
+                  >
+                    <StatusGlyph
+                      bucket={displayBucket}
+                      size={11}
+                      colorClass={colorClass}
+                      style={
+                        activeShadow ? { boxShadow: activeShadow } : undefined
+                      }
+                      className={cn(
+                        "transition-transform duration-200",
+                        (displayBucket === "ready" ||
+                          displayBucket === "watch") &&
+                          "bg-surface",
+                        isActive && "scale-135"
+                      )}
+                    />
+                  </button>
+                </div>
               </div>
             );
           })}
 
           {/* Cell Overflow +N Pills (when >12 tasks share one (priority, urgency) cell) */}
           {overflows.map((cluster) => {
+            const isEntering =
+              !dragState && enteringOverflowKeys.has(cluster.key);
             const hasMatchingTask =
               (highlightedBuckets.size === 0 ||
                 cluster.tasks.some((item) =>
@@ -640,30 +964,32 @@ export function MatrixView({
               <div
                 key={`overflow-${cluster.key}`}
                 style={{ left: `${cluster.x}%`, top: `${cluster.y}%` }}
-                className="absolute z-15 -translate-x-1/2 -translate-y-1/2"
+                className="absolute z-15 -translate-x-1/2 -translate-y-1/2 transition-[left,top] duration-300 ease-out"
               >
-                <button
-                  type="button"
-                  aria-label={t("matrix.moreTasksAria", {
-                    count: cluster.overflowCount,
-                  })}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setListSelection({
-                      kind: "cell",
-                      key: cluster.key,
-                      priority: cluster.priority,
-                      urgency: cluster.urgency,
-                      quadrant: cluster.quadrant,
-                    });
-                  }}
-                  className={cn(
-                    "inline-flex h-5 min-w-6 items-center justify-center rounded-full border border-line-strong bg-surface-elevated px-1.5 font-mono text-[10px] font-medium text-fg-secondary shadow-[var(--wlp-shadow-xs)] transition-colors hover:bg-surface-hover hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted cursor-pointer tabular-nums",
-                    !hasMatchingTask && "opacity-25"
-                  )}
-                >
-                  +{cluster.overflowCount}
-                </button>
+                <div className={isEntering ? "wlp-point-enter" : undefined}>
+                  <button
+                    type="button"
+                    aria-label={t("matrix.moreTasksAria", {
+                      count: cluster.overflowCount,
+                    })}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setListSelection({
+                        kind: "cell",
+                        key: cluster.key,
+                        priority: cluster.priority,
+                        urgency: cluster.urgency,
+                        quadrant: cluster.quadrant,
+                      });
+                    }}
+                    className={cn(
+                      "inline-flex h-5 min-w-6 items-center justify-center rounded-full border border-line-strong bg-surface-elevated px-1.5 font-mono text-[10px] font-medium text-fg-secondary shadow-[var(--wlp-shadow-xs)] transition-colors hover:bg-surface-hover hover:text-fg focus:outline-none focus-visible:ring-2 focus-visible:ring-fg-muted cursor-pointer tabular-nums",
+                      !hasMatchingTask && "opacity-25"
+                    )}
+                  >
+                    +{cluster.overflowCount}
+                  </button>
+                </div>
               </div>
             );
           })}

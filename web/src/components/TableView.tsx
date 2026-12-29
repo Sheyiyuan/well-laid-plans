@@ -41,6 +41,7 @@ interface TableViewProps {
   allTasks?: Task[];
   projectsById: Record<string, Project>;
   groupByEpic: boolean;
+  transitionKey?: string;
   onSelectTask: (task: Task) => void;
   onPatchTask: (code: string, patch: UpdateTaskInput) => void;
 }
@@ -106,6 +107,7 @@ export function TableView({
   allTasks,
   projectsById,
   groupByEpic,
+  transitionKey,
   onSelectTask,
   onPatchTask,
 }: TableViewProps) {
@@ -463,7 +465,10 @@ export function TableView({
         </thead>
 
         {sortedTasks.length === 0 ? (
-          <tbody>
+          <tbody
+            key={transitionKey ? `${transitionKey}::empty` : "empty"}
+            className={transitionKey ? "wlp-fade-in-fast" : undefined}
+          >
             <tr>
               <td
                 colSpan={7}
@@ -480,7 +485,14 @@ export function TableView({
                 ? Math.round((group.doneCount / group.tasks.length) * 100)
                 : 0;
             return (
-              <tbody key={group.key}>
+              <tbody
+                key={
+                  transitionKey
+                    ? `${transitionKey}::${group.key}`
+                    : group.key
+                }
+                className={transitionKey ? "wlp-fade-in-fast" : undefined}
+              >
                 <tr className="border-b border-line bg-surface-secondary/80">
                   <td colSpan={7} className="px-1 py-2">
                     <div className="flex items-center gap-2.5">
@@ -504,7 +516,12 @@ export function TableView({
             );
           })
         ) : (
-          <tbody>{sortedTasks.map(renderRow)}</tbody>
+          <tbody
+            key={transitionKey ? `${transitionKey}::rows` : "rows"}
+            className={transitionKey ? "wlp-fade-in-fast" : undefined}
+          >
+            {sortedTasks.map(renderRow)}
+          </tbody>
         )}
       </table>
     </div>
