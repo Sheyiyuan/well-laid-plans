@@ -237,7 +237,13 @@ export function filterTasks<T extends TaskSummary>(
 ): T[] {
   const qLower = filter.q?.trim().toLowerCase() ?? "";
   const archivedMode = filter.archived ?? "exclude";
+  const codeSet = filter.codes?.length
+    ? new Set(filter.codes.map((code) => code.trim().toUpperCase()))
+    : undefined;
   return tasks.filter((task) => {
+    if (codeSet && !codeSet.has(task.code.trim().toUpperCase())) {
+      return false;
+    }
     if (archivedMode === "exclude" && task.archivedAt !== null) {
       return false;
     }
@@ -401,6 +407,59 @@ export function dedupeStrings(values: readonly string[]): string[] {
     out.push(trimmed);
   }
   return out;
+}
+
+export function applyTagPatch(
+  existing: readonly string[],
+  addTags: readonly string[] = [],
+  removeTags: readonly string[] = [],
+): string[] {
+  const remove = new Set(removeTags.map((tag) => tag.trim()));
+  const kept = dedupeStrings(existing).filter((tag) => !remove.has(tag));
+  return dedupeStrings([...kept, ...addTags]);
+}
+
+export function applyDependsOnPatch(
+  existing: readonly string[],
+  taskCode: string,
+  addDependsOn: readonly string[] = [],
+  removeDependsOn: readonly string[] = [],
+): string[] {
+  const remove = new Set(removeDependsOn.map((dep) => dep.trim().toUpperCase()));
+  const kept = dedupeStrings(existing).filter((dep) => !remove.has(dep.toUpperCase()));
+  const seen = new Set([taskCode.trim().toUpperCase()]);
+  const result: string[] = [];
+  for (const item of [...kept, ...addDependsOn]) {
+    const dep = item.trim();
+    const key = dep.toUpperCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(dep);
+  }
+  return result;
+}
+
+export function applyExternalRefsPatch(
+  existing: readonly ExternalRef[],
+  addRefs: readonly ExternalRef[] = [],
+  removeRefs: readonly string[] = [],
+): ExternalRef[] {
+  const remove = new Set(removeRefs.map((value) => value.trim()));
+  const kept = existing.filter((ref) => {
+    const url = ref.url.trim();
+    return !remove.has(ref.label.trim()) && (!url || !remove.has(url));
+  });
+  // A non-empty URL identifies a ref by itself. Label-only refs use a separate key.
+  const key = (ref: ExternalRef) =>
+    ref.url.trim() ? `url:${ref.url.trim()}` : `label:${ref.label.trim()}`;
+  const seen = new Set(kept.map(key));
+  for (const ref of addRefs) {
+    const id = key(ref);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    kept.push(ref);
+  }
+  return kept;
 }
 
 export function parseCsvParam(value: string | undefined | null): string[] | undefined {

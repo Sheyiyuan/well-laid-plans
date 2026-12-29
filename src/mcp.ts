@@ -3,17 +3,21 @@ import { toTaskSummary } from "./core/logic.js";
 import { SlateError, type SlateService } from "./core/service.js";
 import {
   BUCKETS,
+  BatchGetTasksSchema,
   BucketSchema,
   CreateProjectSchema,
-  ExternalRefSchema,
+  IncrementalTaskSchema,
+  MAX_BATCH_TASK_CODES,
   PRIORITIES,
   PrioritySchema,
   QUADRANTS,
   QuadrantSchema,
   TASK_TYPES,
+  TaskEditSchema,
   TaskTypeSchema,
   URGENCIES,
   UrgencySchema,
+  validateTaskListPatch,
   type ArchivedMode,
   type Bucket,
   type Priority,
@@ -80,6 +84,8 @@ const GetDigestArgs = z.object({
 });
 
 const QueryTasksArgs = z.object({
+  codes: StringOrArray.optional(),
+  includeDetail: z.boolean().default(false),
   projectId: StringOrArray.optional(),
   bucket: z.union([BucketSchema, z.array(BucketSchema)]).optional(),
   tags: StringOrArray.optional(),
@@ -105,51 +111,46 @@ const QueryTasksArgs = z.object({
 });
 
 const GetTaskArgs = z.object({
-  code: z.string().trim().min(1),
+  code: z.string().trim().min(1).optional(),
+  codes: StringOrArray.pipe(BatchGetTasksSchema.shape.codes).optional(),
+}).superRefine(({ code, codes }, ctx) => {
+  if ((code === undefined) === (codes === undefined)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "Provide exactly one of code or codes",
+    });
+  }
 });
 
-const UpsertTaskArgs = z
-  .object({
-    code: z.string().trim().min(1).optional(),
-    projectId: z.string().trim().min(1).optional(),
-    title: z.string().trim().min(1).max(300).optional(),
-    bucket: BucketSchema.optional(),
-    type: TaskTypeSchema.optional(),
-    priority: PrioritySchema.optional(),
-    urgency: UrgencySchema.optional(),
-    epic: z.string().trim().min(1).nullable().optional(),
-    tags: z.array(z.string().trim().min(1)).optional(),
-    dependsOn: z.array(z.string().trim().min(1)).optional(),
-    externalRefs: z.array(ExternalRefSchema).optional(),
-    nextAction: z
-      .string()
-      .nullable()
-      .optional()
-      .transform((v) => (v === null ? "" : v)),
-    detailMd: z
-      .string()
-      .nullable()
-      .optional()
-      .transform((v) => (v === null ? "" : v)),
-    sortOrder: z.number().int().optional(),
-    expectedUpdatedAt: z.string().trim().min(1).optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (!data.code && !data.title) {
+const UpsertTaskArgs = TaskEditSchema.extend({
+  code: z.string().trim().min(1).optional(),
+}).superRefine((args, ctx) => {
+  validateTaskListPatch(args, ctx);
+  if (args.code) return;
+  if (!args.title) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["title"],
+      message: "title is required when creating a new task",
+    });
+  }
+  for (const key of [...IncrementalTaskSchema.keyof().options, "note"] as const) {
+    if (args[key] !== undefined) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        path: ["title"],
-        message: "title is required when creating a new task",
+        path: [key],
+        message: `${key} requires an existing task code`,
       });
     }
-  });
+  }
+});
 
-const MoveTaskArgs = z.object({
+const MoveTaskArgs = IncrementalTaskSchema.extend({
   code: z.string().trim().min(1),
   bucket: BucketSchema,
   nextAction: z.string().optional(),
-  note: z.string().optional(),
-  expectedUpdatedAt: z.string().trim().min(1).optional(),
+  note: TaskEditSchema.shape.note,
+  expectedUpdatedAt: TaskEditSchema.shape.expectedUpdatedAt,
 });
 
 const AppendNoteArgs = z.object({
@@ -178,12 +179,34 @@ const DEPENDS_DOC =
 
 const SERVER_INSTRUCTIONS = [
   "Well-Laid Plans (计划妥当) is a personal requirement and roadmap board.",
-  "Call list_projects first to learn project IDs (or create_project to add one), then get_digest for a quick overview and query_tasks for paginated compact lists; use get_task only when full detail is needed.",
+  "Call list_projects first to learn project IDs (or create_project to add one), then get_digest for a quick overview. Use query_tasks for filtered pages or get_task for full details and notes by code or list of codes.",
   "Quadrants: Q1 important+urgent, Q2 important+not urgent, Q3 not important+urgent, Q4 neither.",
   BUCKET_DOC,
   "Archive is separate from status: archive_task hides a task from all views; archiving an unfinished task means it was cancelled. Archived tasks are excluded from queries unless archived is set to 'only' or 'include' (or legacy includeArchived is true).",
   "There is no delete tool; permanent deletion is only done by a human in the web UI.",
 ].join(" ");
+
+const STRING_LIST = { type: "array", items: { type: "string", minLength: 1 } };
+const EXTERNAL_REFS = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      label: { type: "string", minLength: 1 },
+      url: { type: ["string", "null"] },
+    },
+    required: ["label"],
+  },
+};
+const TASK_PATCH_PROPERTIES = {
+  addTags: { ...STRING_LIST, description: "Append new tags after removals." },
+  removeTags: { ...STRING_LIST, description: "Remove exact tag matches." },
+  addDependsOn: { ...STRING_LIST, description: "Append dependencies after removals." },
+  removeDependsOn: { ...STRING_LIST, description: "Remove dependencies ignoring case." },
+  addExternalRefs: { ...EXTERNAL_REFS, description: "Append references after removals." },
+  removeExternalRefs: { ...STRING_LIST, description: "Remove references by label or URL." },
+  note: { type: "string", minLength: 1, description: "Append a note with this update." },
+};
 
 const MCP_TOOLS: McpToolDefinition[] = [
   {
@@ -276,10 +299,19 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "query_tasks",
     description:
-      "Query tasks with filters and return a paginated compact list (omitting detailMd, including total and hasMore) sorted by urgency, priority, sortOrder, and createdAt. Excludes archived tasks by default.",
+      "Query tasks with filters and pagination, sorted by urgency, priority, sortOrder, and createdAt. Returns compact tasks, total and hasMore by default. Excludes archived tasks by default.",
     inputSchema: {
       type: "object",
       properties: {
+        codes: {
+          oneOf: [{ type: "string" }, STRING_LIST],
+          description: "Filter by task codes as a comma-separated string or array, ignoring case.",
+        },
+        includeDetail: {
+          type: "boolean",
+          default: false,
+          description: "Include detailMd and notes on each returned task.",
+        },
         projectId: {
           oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
         },
@@ -359,13 +391,24 @@ const MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: "get_task",
-    description: "Get full task details including detailMd and all notes by task code.",
+    description: "Get full details and notes. Supply exactly one of code or codes.",
     inputSchema: {
       type: "object",
       properties: {
-        code: { type: "string", description: "Task code such as APP-001." },
+        code: {
+          type: "string",
+          minLength: 1,
+          description: "One task code such as APP-001. Returns task and notes or an error if missing.",
+        },
+        codes: {
+          oneOf: [
+            { type: "string", minLength: 1 },
+            { ...STRING_LIST, minItems: 1, maxItems: MAX_BATCH_TASK_CODES },
+          ],
+          description: `Provide 1 to ${MAX_BATCH_TASK_CODES} codes as a comma-separated string or array. Returns items and notFound in request order.`,
+        },
       },
-      required: ["code"],
+      oneOf: [{ required: ["code"] }, { required: ["codes"] }],
       additionalProperties: false,
     },
     annotations: {
@@ -378,7 +421,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "upsert_task",
     description:
-      "Create a new task (omit code; title required) or update an existing task (provide code; title optional).",
+      "Create a task with a title or update an existing task by code. Incremental edits and note require code. For each list, use a full replacement or add/remove fields.",
     inputSchema: {
       type: "object",
       properties: {
@@ -402,17 +445,8 @@ const MCP_TOOLS: McpToolDefinition[] = [
           items: { type: "string" },
           description: DEPENDS_DOC,
         },
-        externalRefs: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: {
-              label: { type: "string" },
-              url: { type: ["string", "null"] },
-            },
-            required: ["label"],
-          },
-        },
+        externalRefs: EXTERNAL_REFS,
+        ...TASK_PATCH_PROPERTIES,
         nextAction: { type: ["string", "null"] },
         detailMd: { type: ["string", "null"] },
         sortOrder: { type: "integer" },
@@ -434,14 +468,14 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "move_task",
     description:
-      "Move a task to another bucket, optionally updating nextAction and appending a note.",
+      "Move a task to another bucket, optionally editing lists, updating nextAction and appending a note.",
     inputSchema: {
       type: "object",
       properties: {
         code: { type: "string" },
         bucket: { type: "string", enum: [...BUCKETS], description: BUCKET_DOC },
         nextAction: { type: "string" },
-        note: { type: "string" },
+        ...TASK_PATCH_PROPERTIES,
         expectedUpdatedAt: {
           type: "string",
           description:
@@ -569,6 +603,7 @@ async function callTool(
         const archivedMode: ArchivedMode =
           args.archived ?? (args.includeArchived ? "include" : "exclude");
         const filter: TaskFilter = {
+          codes: args.codes,
           projectId: args.projectId,
           bucket: toArray<Bucket>(args.bucket),
           tags: args.tags,
@@ -585,7 +620,8 @@ async function callTool(
         const limit = args.limit ?? 50;
         const offset = args.offset ?? 0;
         const result = await service.listTasks(filter, {
-          compact: true,
+          compact: !args.includeDetail,
+          includeNotes: args.includeDetail,
           limit,
           offset,
         });
@@ -601,7 +637,8 @@ async function callTool(
       }
       case "get_task": {
         const args = GetTaskArgs.parse(argsObj);
-        const found = await service.getTask(args.code);
+        if (args.codes) return toolResult(await service.getTasksBatch(args.codes));
+        const found = await service.getTask(args.code!);
         if (!found) {
           return toolResult({ error: `Task '${args.code}' not found` }, true);
         }
@@ -610,23 +647,9 @@ async function callTool(
       case "upsert_task": {
         const args = UpsertTaskArgs.parse(argsObj);
         if (args.code) {
-          const task = await service.updateTask(args.code, {
-            projectId: args.projectId,
-            title: args.title,
-            bucket: args.bucket,
-            type: args.type,
-            priority: args.priority,
-            urgency: args.urgency,
-            epic: args.epic,
-            tags: args.tags,
-            dependsOn: args.dependsOn,
-            externalRefs: args.externalRefs,
-            nextAction: args.nextAction,
-            detailMd: args.detailMd,
-            sortOrder: args.sortOrder,
-            expectedUpdatedAt: args.expectedUpdatedAt,
-          });
-          return toolResult({ task, created: false });
+          const { code, ...patch } = args;
+          const { task, note } = await service.updateTaskWithNote(code, patch);
+          return toolResult({ task, created: false, ...(note ? { note } : {}) });
         }
         const task = await service.createTask({
           projectId: args.projectId,
@@ -646,13 +669,15 @@ async function callTool(
         return toolResult({ task, created: true });
       }
       case "move_task": {
-        const args = MoveTaskArgs.parse(argsObj);
+        const { code, bucket, nextAction, note, expectedUpdatedAt, ...incremental } =
+          MoveTaskArgs.parse(argsObj);
         const moved = await service.moveTask(
-          args.code,
-          args.bucket,
-          args.nextAction,
-          args.note,
-          args.expectedUpdatedAt,
+          code,
+          bucket,
+          nextAction,
+          note,
+          expectedUpdatedAt,
+          incremental,
         );
         return toolResult(moved);
       }
@@ -755,7 +780,7 @@ async function processJsonRpcMessage(
           },
           serverInfo: {
             name: "well-laid-plans",
-            version: "0.1.0",
+            version: "0.2.0",
           },
           instructions: SERVER_INSTRUCTIONS,
         },

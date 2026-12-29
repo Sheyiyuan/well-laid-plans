@@ -20,7 +20,7 @@ import (
 
 // Build metadata injected via -ldflags.
 var (
-	Version   = "0.1.0"
+	Version   = "0.2.0"
 	Commit    = "dev"
 	BuildDate = "unknown"
 )
@@ -145,14 +145,17 @@ COMMANDS
     wlp project add --name <n> [--prefix] [--color]              [write] Create a project
 
   Tasks:
-    wlp task list [filters...] [--unblocked] [--archived] [--limit N] [--offset N] [read] Query tasks (compact)
-    wlp task get <code>                                               [read]  Full detail + notes
-    wlp task add --title <t> [fields...] [--detail <md|->]            [write] Create task
-    wlp task edit <code> [fields...] [--detail <md|->]                [write] Partial update
-    wlp task move <code> --bucket <b> [--next] [--note <text|->]      [write] Move bucket (+ note)
-    wlp task note <code> <content|->                                  [write] Append progress note
-    wlp task archive <code>                                           [write] Archive (cancel if open)
-    wlp task restore <code>                                           [write] Restore archived task
+    wlp task list [filters...] [--codes <csv>] [--full] [--include-detail] [read] Query tasks (compact by default)
+      Filters include --unblocked, --archived <mode>, --limit N and --offset N.
+    wlp task get <code1> [code2 ...]                                     [read]  Full detail + notes (spaces or commas)
+    wlp task add --title <t> [fields...] [--detail <md|->]               [write] Create task
+    wlp task edit <code> [fields...] [--detail <md|->] [--note <text|->] [write] Partial update
+    wlp task move <code> --bucket <b> [--next <text>] [--note <text|->]  [write] Move bucket
+      Both edit and move accept --add-tag, --rm-tag, --add-depends, --rm-depends,
+      --add-ref, --rm-ref and --expected-updated-at <iso>.
+    wlp task note <code> <content|->                                     [write] Append progress note
+    wlp task archive <code>                                              [write] Archive (cancel if open)
+    wlp task restore <code>                                              [write] Restore archived task
 
   Utilities:
     wlp api <METHOD> <PATH> [--params k=v] [--data <json|->]     [write] Raw API escape hatch
@@ -1216,6 +1219,7 @@ func (a *App) runTask(w *output.Writer, opts GlobalOptions, args []string) *outp
 
 func (a *App) runTaskList(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
 	pf, err := parseCommandArgs(args, []flagDef{
+		{Name: "codes", Alias: "code"},
 		{Name: "project"},
 		{Name: "bucket"},
 		{Name: "tag", Alias: "tags"},
@@ -1231,6 +1235,7 @@ func (a *App) runTaskList(w *output.Writer, opts GlobalOptions, args []string) *
 		{Name: "limit"},
 		{Name: "offset"},
 		{Name: "full", IsBool: true},
+		{Name: "include-detail", IsBool: true},
 	})
 	if err != nil {
 		return err
@@ -1298,8 +1303,14 @@ func (a *App) runTaskList(w *output.Writer, opts GlobalOptions, args []string) *
 	}
 
 	q := url.Values{}
-	if !pf.Bool("full") {
+	includeDetail := pf.Bool("include-detail")
+	if includeDetail {
+		q.Set("includeDetail", "1")
+	} else if !pf.Bool("full") {
 		q.Set("compact", "1")
+	}
+	if codes := parseTaskCodes(pf.Strings("codes")); len(codes) > 0 {
+		q.Set("codes", strings.Join(codes, ","))
 	}
 	if v := strings.Join(pf.CSV("project"), ","); v != "" {
 		q.Set("projectId", v)
@@ -1374,9 +1385,25 @@ func (a *App) runTaskList(w *output.Writer, opts GlobalOptions, args []string) *
 	}
 
 	w.WriteSuccess(resp, func(out io.Writer) {
-		renderTaskList(out, resp)
+		renderTaskList(out, resp, includeDetail)
 	})
 	return nil
+}
+
+func parseTaskCodes(args []string) []string {
+	var codes []string
+	seen := make(map[string]bool)
+	for _, arg := range args {
+		for _, part := range strings.Split(arg, ",") {
+			code := strings.TrimSpace(part)
+			key := strings.ToUpper(code)
+			if code != "" && !seen[key] {
+				seen[key] = true
+				codes = append(codes, code)
+			}
+		}
+	}
+	return codes
 }
 
 func (a *App) runTaskGet(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
@@ -1384,32 +1411,54 @@ func (a *App) runTaskGet(w *output.Writer, opts GlobalOptions, args []string) *o
 	if err != nil {
 		return err
 	}
-	if len(pf.positionals) != 1 {
-		return output.UsageError("task code is required", "Usage: wlp task get <code>")
-	}
-	code := strings.TrimSpace(pf.positionals[0])
-	if code == "" {
-		return output.UsageError("task code cannot be empty", "Usage: wlp task get <code>")
+	codes := parseTaskCodes(pf.positionals)
+	if len(codes) == 0 {
+		return output.UsageError("task code is required", "Usage: wlp task get <code1> [code2 ...]")
 	}
 
 	c, _, err := resolveClient(opts)
 	if err != nil {
 		return err
 	}
-	path := "/api/tasks/" + url.PathEscape(code)
+	method, path := "GET", "/api/tasks/batch"
+	var query url.Values
+	var body any
+	switch {
+	case len(codes) == 1:
+		path = "/api/tasks/" + url.PathEscape(codes[0])
+	case len(codes) <= 30:
+		query = url.Values{"codes": {strings.Join(codes, ",")}}
+	default:
+		// Keep large batches out of the URL.
+		method = "POST"
+		body = map[string][]string{"codes": codes}
+	}
 	if opts.DryRun {
-		dr := c.BuildDryRun("GET", path, nil, nil)
+		dr := c.BuildDryRun(method, path, query, body)
 		w.WriteSuccess(dr, func(out io.Writer) { w.WritePrettyJSON(dr) })
 		return nil
 	}
 
-	var resp client.TaskDetailResponse
-	if err := c.Do("GET", path, nil, nil, &resp); err != nil {
+	if len(codes) == 1 {
+		var resp client.TaskDetailResponse
+		if err := c.Do(method, path, query, body, &resp); err != nil {
+			return err
+		}
+		w.WriteSuccess(resp, func(out io.Writer) { renderTaskDetail(out, resp) })
+		return nil
+	}
+
+	var resp client.TaskBatchResponse
+	if err := c.Do(method, path, query, body, &resp); err != nil {
 		return err
 	}
-	w.WriteSuccess(resp, func(out io.Writer) {
-		renderTaskDetail(out, resp)
-	})
+	if resp.Items == nil {
+		resp.Items = []client.TaskDetailResponse{}
+	}
+	if resp.NotFound == nil {
+		resp.NotFound = []string{}
+	}
+	w.WriteSuccess(resp, func(out io.Writer) { renderTaskBatch(out, resp) })
 	return nil
 }
 
@@ -1468,7 +1517,72 @@ func (a *App) runTaskAdd(w *output.Writer, opts GlobalOptions, args []string) *o
 	return nil
 }
 
-var taskEditFlagDefs = append(slices.Clone(taskWriteFlagDefs), flagDef{Name: "expected-updated-at"})
+var taskPatchFlagDefs = []flagDef{
+	{Name: "add-tag", Alias: "add-tags"},
+	{Name: "rm-tag", Alias: "rm-tags"},
+	{Name: "add-depends", Alias: "add-depends-on"},
+	{Name: "rm-depends", Alias: "rm-depends-on"},
+	{Name: "add-ref", Alias: "add-refs"},
+	{Name: "rm-ref", Alias: "rm-refs"},
+	{Name: "note"},
+	{Name: "expected-updated-at"},
+}
+
+var taskEditFlagDefs = slices.Concat(taskWriteFlagDefs, taskPatchFlagDefs)
+var taskMoveFlagDefs = slices.Concat([]flagDef{{Name: "bucket"}, {Name: "next"}}, taskPatchFlagDefs)
+
+func applyIncrementalFlags(pf *parsedFlags, payload map[string]any) *output.CLIError {
+	for _, group := range []struct{ replace, add, remove string }{
+		{"tags", "add-tag", "rm-tag"},
+		{"depends", "add-depends", "rm-depends"},
+		{"ref", "add-ref", "rm-ref"},
+	} {
+		if pf.Seen(group.replace) && (pf.Seen(group.add) || pf.Seen(group.remove)) {
+			return output.UsageError(fmt.Sprintf("cannot combine --%s with --%s or --%s", group.replace, group.add, group.remove), "")
+		}
+	}
+
+	for _, param := range []struct{ flag, field string }{
+		{"add-tag", "addTags"},
+		{"rm-tag", "removeTags"},
+		{"add-depends", "addDependsOn"},
+		{"rm-depends", "removeDependsOn"},
+	} {
+		if !pf.Seen(param.flag) {
+			continue
+		}
+		values := pf.CSV(param.flag)
+		if len(values) == 0 {
+			return output.UsageError("--"+param.flag+" cannot be empty", "")
+		}
+		payload[param.field] = values
+	}
+
+	// Reference labels and URLs may contain commas. Each flag supplies one item.
+	if pf.Seen("add-ref") {
+		refs, err := parseExternalRefs("add-ref", pf.Strings("add-ref"))
+		if err != nil {
+			return err
+		}
+		payload["addExternalRefs"] = refs
+	}
+	if pf.Seen("rm-ref") {
+		seen := make(map[string]bool)
+		var refs []string
+		for _, raw := range pf.Strings("rm-ref") {
+			value := strings.TrimSpace(raw)
+			if value == "" {
+				return output.UsageError("--rm-ref cannot be empty", "Pass a reference label or URL.")
+			}
+			if !seen[value] {
+				seen[value] = true
+				refs = append(refs, value)
+			}
+		}
+		payload["removeExternalRefs"] = refs
+	}
+	return nil
+}
 
 func (a *App) runTaskEdit(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
 	pf, err := parseCommandArgs(args, taskEditFlagDefs)
@@ -1482,10 +1596,31 @@ func (a *App) runTaskEdit(w *output.Writer, opts GlobalOptions, args []string) *
 	if code == "" {
 		return output.UsageError("task code cannot be empty", "Usage: wlp task edit <code> [options...]")
 	}
+	if pf.String("detail") == "-" && pf.String("note") == "-" {
+		return output.UsageError("cannot read both --detail and --note from stdin", "Pass one of the values directly.")
+	}
+	return a.runTaskPatch(w, opts, code, "Updated", pf)
+}
 
+func (a *App) runTaskPatch(w *output.Writer, opts GlobalOptions, code, action string, pf *parsedFlags) *output.CLIError {
 	payload, err := a.buildTaskPayload(pf, false)
 	if err != nil {
 		return err
+	}
+	if err := applyIncrementalFlags(pf, payload); err != nil {
+		return err
+	}
+	var noteText string
+	if pf.Seen("note") {
+		text, err := a.readTextOrStdin(pf.String("note"))
+		if err != nil {
+			return err
+		}
+		noteText = strings.TrimSpace(text)
+		if noteText == "" {
+			return output.UsageError("--note cannot be empty", "Provide non-empty note text or pipe via stdin with '-'.")
+		}
+		payload["note"] = noteText
 	}
 	if len(payload) == 0 {
 		return output.UsageError(
@@ -1519,8 +1654,26 @@ func (a *App) runTaskEdit(w *output.Writer, opts GlobalOptions, args []string) *
 	if err := c.Do("PATCH", path, nil, payload, &resp); err != nil {
 		return err
 	}
+	if noteText == "" {
+		resp.Note = nil
+	} else if resp.Note == nil || resp.Note.ID == "" {
+		// Older servers ignore note on PATCH. Only append after a successful update.
+		var noteResp client.NoteResponse
+		if err := c.Do("POST", path+"/notes", nil, map[string]string{"content": noteText}, &noteResp); err != nil {
+			return err
+		}
+		resp.Note = &noteResp.Note
+		if noteResp.TaskUpdatedAt != "" {
+			resp.Task.UpdatedAt = noteResp.TaskUpdatedAt
+		} else if noteResp.Note.CreatedAt != "" {
+			resp.Task.UpdatedAt = noteResp.Note.CreatedAt
+		}
+	}
 	w.WriteSuccess(resp, func(out io.Writer) {
-		renderTaskSummary(out, "Updated", resp.Task)
+		renderTaskSummary(out, action, resp.Task)
+		if resp.Note != nil {
+			renderNote(out, *resp.Note)
+		}
 	})
 	return nil
 }
@@ -1591,7 +1744,7 @@ func (a *App) buildTaskPayload(pf *parsedFlags, isCreate bool) (map[string]any, 
 		payload["dependsOn"] = deps
 	}
 	if pf.Seen("ref") {
-		refs, err := parseExternalRefs(pf.Strings("ref"))
+		refs, err := parseExternalRefs("ref", pf.Strings("ref"))
 		if err != nil {
 			return nil, err
 		}
@@ -1618,110 +1771,20 @@ func (a *App) buildTaskPayload(pf *parsedFlags, isCreate bool) (map[string]any, 
 }
 
 func (a *App) runTaskMove(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
-	pf, err := parseCommandArgs(args, []flagDef{
-		{Name: "bucket"},
-		{Name: "next"},
-		{Name: "note"},
-		{Name: "expected-updated-at"},
-	})
+	pf, err := parseCommandArgs(args, taskMoveFlagDefs)
 	if err != nil {
 		return err
 	}
-	if len(pf.positionals) != 1 {
-		return output.UsageError(
-			"task code is required",
-			"Usage: wlp task move <code> --bucket <in_progress|ready|watch|needs_decision|done> [--next <text>] [--note <text>] [--expected-updated-at <iso>]",
-		)
+	if len(pf.positionals) != 1 || strings.TrimSpace(pf.positionals[0]) == "" {
+		return output.UsageError("task code is required", "Usage: wlp task move <code> --bucket <bucket> [options...]")
 	}
-	code := strings.TrimSpace(pf.positionals[0])
-	bucket := strings.TrimSpace(pf.String("bucket"))
-	if bucket == "" {
+	if strings.TrimSpace(pf.String("bucket")) == "" {
 		return output.UsageError(
 			"--bucket is required",
 			"Allowed buckets: "+strings.Join(schema.Buckets, ", "),
 		)
 	}
-	if err := validateEnumSingle("bucket", bucket, schema.Buckets); err != nil {
-		return err
-	}
-
-	patchPayload := map[string]any{"bucket": bucket}
-	if pf.Seen("next") {
-		patchPayload["nextAction"] = pf.String("next")
-	}
-	if pf.Seen("expected-updated-at") {
-		expectedUpdatedAt := strings.TrimSpace(pf.String("expected-updated-at"))
-		if expectedUpdatedAt == "" {
-			return output.UsageError(
-				"--expected-updated-at cannot be empty",
-				"Pass the task's updatedAt timestamp from 'wlp task get <code>'.",
-			)
-		}
-		patchPayload["expectedUpdatedAt"] = expectedUpdatedAt
-	}
-
-	noteText := ""
-	if pf.Seen("note") {
-		txt, rErr := a.readTextOrStdin(pf.String("note"))
-		if rErr != nil {
-			return rErr
-		}
-		noteText = strings.TrimSpace(txt)
-	}
-
-	c, _, err := resolveClient(opts)
-	if err != nil {
-		return err
-	}
-
-	patchPath := "/api/tasks/" + url.PathEscape(code)
-	notesPath := patchPath + "/notes"
-
-	if opts.DryRun {
-		patchDR := c.BuildDryRun("PATCH", patchPath, nil, patchPayload)
-		if noteText != "" {
-			noteDR := c.BuildDryRun("POST", notesPath, nil, map[string]any{"content": noteText})
-			combined := map[string]any{
-				"dryRun":   true,
-				"requests": []client.DryRunRequest{patchDR, noteDR},
-			}
-			w.WriteSuccess(combined, func(out io.Writer) { w.WritePrettyJSON(combined) })
-			return nil
-		}
-		w.WriteSuccess(patchDR, func(out io.Writer) { w.WritePrettyJSON(patchDR) })
-		return nil
-	}
-
-	var moved client.TaskResponse
-	if err := c.Do("PATCH", patchPath, nil, patchPayload, &moved); err != nil {
-		return err
-	}
-
-	if noteText != "" {
-		var noteResp client.NoteResponse
-		if err := c.Do("POST", notesPath, nil, map[string]any{"content": noteText}, &noteResp); err != nil {
-			return err
-		}
-		if noteResp.TaskUpdatedAt != "" {
-			moved.Task.UpdatedAt = noteResp.TaskUpdatedAt
-		} else if noteResp.Note.CreatedAt != "" {
-			moved.Task.UpdatedAt = noteResp.Note.CreatedAt
-		}
-		combined := map[string]any{
-			"task": moved.Task,
-			"note": noteResp.Note,
-		}
-		w.WriteSuccess(combined, func(out io.Writer) {
-			renderTaskSummary(out, "Moved", moved.Task)
-			renderNote(out, noteResp.Note)
-		})
-		return nil
-	}
-
-	w.WriteSuccess(moved, func(out io.Writer) {
-		renderTaskSummary(out, "Moved", moved.Task)
-	})
-	return nil
+	return a.runTaskPatch(w, opts, strings.TrimSpace(pf.positionals[0]), "Moved", pf)
 }
 
 func (a *App) runTaskNote(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
@@ -2064,11 +2127,14 @@ func parseAPIParamsEntry(rawParam string) ([][2]string, *output.CLIError) {
 	return out, nil
 }
 
-func parseExternalRefs(raws []string) ([]client.ExternalRef, *output.CLIError) {
+func parseExternalRefs(flag string, raws []string) ([]client.ExternalRef, *output.CLIError) {
 	refs := make([]client.ExternalRef, 0, len(raws))
 	for _, raw := range raws {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
+			if flag == "add-ref" {
+				return nil, output.UsageError("--add-ref cannot be empty", "Pass a reference label or label=url.")
+			}
 			continue
 		}
 		label, refURL, hasEq := strings.Cut(trimmed, "=")
@@ -2076,15 +2142,15 @@ func parseExternalRefs(raws []string) ([]client.ExternalRef, *output.CLIError) {
 		refURL = strings.TrimSpace(refURL)
 		if label == "" {
 			return nil, output.UsageError(
-				fmt.Sprintf("invalid --ref %q: label cannot be empty", raw),
-				"Use format: --ref \"Label=https://example.com\"",
+				fmt.Sprintf("invalid --%s %q: label cannot be empty", flag, raw),
+				fmt.Sprintf("Use format: --%s \"Label=https://example.com\"", flag),
 			)
 		}
 		if hasEq && refURL != "" {
 			parsed, err := url.Parse(refURL)
 			if err != nil || parsed.Scheme == "" || !slices.Contains([]string{"http", "https", "mailto"}, strings.ToLower(parsed.Scheme)) {
 				return nil, output.UsageError(
-					fmt.Sprintf("invalid --ref URL %q", refURL),
+					fmt.Sprintf("invalid --%s URL %q", flag, refURL),
 					"URL must use http://, https://, or mailto:.",
 				)
 			}

@@ -3,14 +3,20 @@ package commands
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
+	"well-laid-plans/cli/internal/client"
 	"well-laid-plans/cli/internal/config"
 	"well-laid-plans/cli/internal/output"
+	"well-laid-plans/cli/internal/schema"
 )
 
 type testEnvelope struct {
@@ -951,5 +957,421 @@ func TestOptimisticLockingEditMoveAndConflictMapping(t *testing.T) {
 	)
 	if code != output.ExitAPI || env.OK || env.Error == nil || env.Error.Type != "rate_limited" {
 		t.Fatalf("expected rate_limited on 429, got code=%d raw=%s", code, raw)
+	}
+}
+
+func runSuccess[T any](t *testing.T, stdin string, args ...string) T {
+	t.Helper()
+	code, env, raw := runCLI(t, stdin, args...)
+	if code != output.ExitOK || !env.OK {
+		t.Fatalf("%v failed with exit %d: %s", args, code, raw)
+	}
+	var result T
+	if err := json.Unmarshal(env.Data, &result); err != nil {
+		t.Fatalf("decode %v: %v, data=%s", args, err, env.Data)
+	}
+	return result
+}
+
+type taskExchange struct {
+	route    string
+	query    url.Values
+	body     map[string]any
+	status   int
+	response string
+}
+
+type testTransport func(*http.Request) (*http.Response, error)
+
+func (fn testTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+// Check the exact sequence of HTTP requests, including any legacy note POST.
+func expectTaskRequests(t *testing.T, calls ...taskExchange) {
+	t.Helper()
+	isolateConfig(t)
+	t.Setenv("WLP_URL", "https://tasks.example.com")
+	previous := http.DefaultTransport
+	t.Cleanup(func() {
+		http.DefaultTransport = previous
+		if len(calls) > 0 {
+			t.Errorf("missing request: %s", calls[0].route)
+		}
+	})
+	http.DefaultTransport = testTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		route := r.Method + " " + r.URL.Path
+		if len(calls) == 0 {
+			t.Errorf("unexpected request: %s", route)
+			return nil, fmt.Errorf("unexpected request: %s", route)
+		}
+		want := calls[0]
+		calls = calls[1:]
+		if route != want.route || r.URL.Query().Encode() != want.query.Encode() {
+			t.Errorf("got %s %v, want %s %v", route, r.URL.Query(), want.route, want.query)
+		}
+		var body map[string]any
+		if r.Body != nil {
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode %s body: %v", route, err)
+			}
+		}
+		if !reflect.DeepEqual(body, want.body) {
+			t.Errorf("%s body = %#v, want %#v", route, body, want.body)
+		}
+		w := httptest.NewRecorder()
+		w.Header().Set("Content-Type", "application/json")
+		if want.status != 0 {
+			w.WriteHeader(want.status)
+		}
+		w.WriteString(want.response)
+		return w.Result(), nil
+	})
+}
+
+func TestTaskEditIncrementalFlags(t *testing.T) {
+	args := []string{
+		"task", "edit", "T-010",
+		"--add-tag", " cli,docs,cli ", "--add-tags", "docs,api",
+		"--rm-tag", "old,stale", "--rm-tags", " old ",
+		"--add-depends", "T-004,T-002", "--add-depends-on", "T-004, Review needed",
+		"--rm-depends", "T-008,T-003", "--rm-depends-on", "T-008",
+		"--add-ref", "Spec=https://example.com/a,b?q=1,2", "--add-refs", " Contact=mailto:team@example.com ",
+		"--rm-ref", " Draft ", "--rm-refs", "https://example.com/old,link", "--rm-ref", "Draft",
+		"--expected-updated-at", " 2026-01-01T00:00:00Z ",
+	}
+	want := map[string]any{
+		"addTags":         []any{"cli", "docs", "api"},
+		"removeTags":      []any{"old", "stale"},
+		"addDependsOn":    []any{"T-004", "T-002", "Review needed"},
+		"removeDependsOn": []any{"T-008", "T-003"},
+		"addExternalRefs": []any{
+			map[string]any{"label": "Spec", "url": "https://example.com/a,b?q=1,2"},
+			map[string]any{"label": "Contact", "url": "mailto:team@example.com"},
+		},
+		"removeExternalRefs": []any{"Draft", "https://example.com/old,link"},
+		"expectedUpdatedAt":  "2026-01-01T00:00:00Z",
+	}
+	expectTaskRequests(t, taskExchange{
+		route: "PATCH /api/tasks/T-010", body: want,
+		response: `{"task":{"code":"T-010","tags":["cli","docs","api"]}}`,
+	})
+	dr := runSuccess[client.DryRunRequest](t, "", append(args, "--dry-run")...)
+	if !dr.DryRun || dr.Method != "PATCH" || !strings.HasSuffix(dr.URL, "/api/tasks/T-010") || !reflect.DeepEqual(dr.Body, want) {
+		t.Fatalf("unexpected preview: %+v", dr)
+	}
+	resp := runSuccess[map[string]json.RawMessage](t, "", args...)
+	if len(resp) != 1 || resp["task"] == nil || bytes.Contains(resp["task"], []byte(`"notes"`)) {
+		t.Fatalf("expected task only, got %s", resp)
+	}
+}
+
+func TestTaskPatchUsageErrors(t *testing.T) {
+	isolateConfig(t)
+	for _, flags := range [][]string{
+		{"--tags", "a", "--add-tag", "b"},
+		{"--tag", "", "--rm-tags", "b"},
+		{"--depends", "T-002", "--add-depends", "T-003"},
+		{"--depends-on", "", "--rm-depends-on", "T-003"},
+		{"--ref", "a", "--add-ref", "b"},
+		{"--ref", "", "--rm-ref", "a"},
+		{"--add-tag", ""}, {"--rm-tag", " , "},
+		{"--add-depends", ",,"}, {"--rm-depends", " "},
+		{"--add-ref", ""}, {"--add-ref", "valid", "--add-ref", "  "},
+		{"--add-ref", "=https://example.com"}, {"--add-ref", "bad=javascript:alert(1)"},
+		{"--rm-ref", " "}, {"--rm-ref", "valid", "--rm-ref", ""},
+	} {
+		args := append([]string{"task", "edit", "T-001", "--priority", "P1"}, flags...)
+		code, env, raw := runCLI(t, "", args...)
+		if code != output.ExitUsage || env.Error == nil || env.Error.Type != "usage_error" {
+			t.Errorf("expected usage error for %q, got %d: %s", flags, code, raw)
+		}
+	}
+	for _, args := range [][]string{
+		{"task", "edit", "T-001", "--note", "  "},
+		{"task", "edit", "T-001", "--note", "-"},
+		{"task", "move", "T-001", "--bucket", "done", "--note", ""},
+	} {
+		code, env, raw := runCLI(t, " \n", args...)
+		if code != output.ExitUsage || env.Error == nil || env.Error.Message != "--note cannot be empty" {
+			t.Errorf("expected empty note error for %q, got %d: %s", args, code, raw)
+		}
+	}
+	code, env, raw := runCLI(t, "text", "task", "edit", "T-001", "--detail", "-", "--note", "-")
+	if code != output.ExitUsage || env.Error == nil || env.Error.Message != "cannot read both --detail and --note from stdin" {
+		t.Fatalf("expected conflicting stdin error, got %d: %s", code, raw)
+	}
+}
+
+func TestTaskEditAndMoveWithNote(t *testing.T) {
+	const note = `{"id":"n1","taskCode":"T-010","content":"Verified","createdAt":"2026-01-02T00:00:01Z"}`
+	const atomicResponse = `{"task":{"code":"T-010","updatedAt":"2026-01-02T00:00:01Z"},"note":` + note + `}`
+	const legacyResponse = `{"task":{"code":"T-010","updatedAt":"2026-01-02T00:00:00Z"}}`
+	for _, tc := range []struct {
+		command string
+		args    []string
+		body    map[string]any
+	}{
+		{
+			command: "edit",
+			args:    []string{"task", "edit", "T-010", "--note", "-"},
+			body:    map[string]any{"note": "Verified"},
+		},
+		{
+			command: "move",
+			args: []string{
+				"task", "move", "T-010", "--bucket", "done", "--next", "Archive",
+				"--add-tag", "shipped,cli", "--rm-tag", "review",
+				"--add-depends", "T-001", "--rm-depends", "T-002",
+				"--add-ref", "MR=https://example.com/1,2", "--rm-ref", "Draft",
+				"--note", " Verified ", "--expected-updated-at", "2026-01-01T00:00:00Z",
+			},
+			body: map[string]any{
+				"bucket": "done", "nextAction": "Archive", "note": "Verified",
+				"addTags": []any{"shipped", "cli"}, "removeTags": []any{"review"},
+				"addDependsOn": []any{"T-001"}, "removeDependsOn": []any{"T-002"},
+				"addExternalRefs":    []any{map[string]any{"label": "MR", "url": "https://example.com/1,2"}},
+				"removeExternalRefs": []any{"Draft"}, "expectedUpdatedAt": "2026-01-01T00:00:00Z",
+			},
+		},
+	} {
+		const stdin = "  Verified\n"
+		t.Run(tc.command+"/dry-run", func(t *testing.T) {
+			expectTaskRequests(t)
+			dr := runSuccess[client.DryRunRequest](t, stdin, append(tc.args, "--dry-run")...)
+			if !dr.DryRun || dr.Method != "PATCH" || !strings.HasSuffix(dr.URL, "/api/tasks/T-010") || !reflect.DeepEqual(dr.Body, tc.body) {
+				t.Fatalf("expected single PATCH preview, got %+v", dr)
+			}
+		})
+		for _, mode := range []string{"atomic", "legacy"} {
+			t.Run(tc.command+"/"+mode, func(t *testing.T) {
+				patch := taskExchange{route: "PATCH /api/tasks/T-010", body: tc.body, response: atomicResponse}
+				wantUpdated := "2026-01-02T00:00:01Z"
+				if mode == "legacy" {
+					patch.response = legacyResponse
+					wantUpdated = "2026-01-02T00:00:02Z"
+					expectTaskRequests(t, patch, taskExchange{
+						route: "POST /api/tasks/T-010/notes", status: http.StatusCreated,
+						body:     map[string]any{"content": "Verified"},
+						response: `{"note":` + note + `,"taskUpdatedAt":"2026-01-02T00:00:02Z"}`,
+					})
+				} else {
+					expectTaskRequests(t, patch)
+				}
+				resp := runSuccess[client.TaskResponse](t, stdin, tc.args...)
+				if resp.Task.Code != "T-010" || resp.Task.UpdatedAt != wantUpdated || resp.Note == nil || resp.Note.ID != "n1" || resp.Note.Content != "Verified" {
+					t.Fatalf("unexpected response: %+v", resp)
+				}
+			})
+		}
+	}
+}
+
+func TestTaskPatchNoteTTY(t *testing.T) {
+	const response = `{"task":{"code":"T-010"},"note":{"id":"n1","taskCode":"T-010","content":"Verified"}}`
+	expectTaskRequests(t,
+		taskExchange{
+			route: "PATCH /api/tasks/T-010", response: response,
+			body: map[string]any{"detailMd": "# Plan\n", "externalRefs": []any{}, "addTags": []any{"cli"}, "note": "Verified"},
+		},
+		taskExchange{
+			route: "PATCH /api/tasks/T-010", response: response,
+			body: map[string]any{"bucket": "done", "note": "Verified"},
+		},
+	)
+	for _, tc := range []struct {
+		args   []string
+		action string
+	}{
+		{[]string{"edit", "T-010", "--detail", "-", "--ref", "", "--add-tag", "cli", "--note", "Verified"}, "Updated"},
+		{[]string{"move", "T-010", "--bucket", "done", "--note", "Verified"}, "Moved"},
+	} {
+		var out bytes.Buffer
+		w := output.NewWriter(&out, &out, output.ModeAuto)
+		w.IsTTY = true
+		app := App{Stdin: strings.NewReader("# Plan\n")}
+		if err := app.runTask(w, GlobalOptions{}, tc.args); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(out.String(), tc.action+" T-010") || !strings.Contains(out.String(), "Note added to T-010") ||
+			strings.Count(out.String(), "Verified") != 1 {
+			t.Errorf("unexpected %s display:\n%s", tc.action, out.String())
+		}
+	}
+}
+
+func TestTaskEditNoteConflict(t *testing.T) {
+	expectTaskRequests(t, taskExchange{
+		route: "PATCH /api/tasks/T-010", status: http.StatusConflict,
+		body:     map[string]any{"title": "Edited", "note": "Verified", "expectedUpdatedAt": "2026-01-01T00:00:00Z"},
+		response: `{"error":"Stale task","code":"CONFLICT_STALE_TASK","currentTask":{"code":"T-010"}}`,
+	})
+	code, env, raw := runCLI(t, "", "task", "edit", "T-010", "--title", "Edited", "--note", "Verified",
+		"--expected-updated-at", "2026-01-01T00:00:00Z")
+	if code != output.ExitAPI || env.Error == nil || env.Error.Type != "conflict" || env.Error.Details["code"] != "CONFLICT_STALE_TASK" {
+		t.Fatalf("expected stale task conflict, got %d: %s", code, raw)
+	}
+}
+
+func TestTaskCommandSchemas(t *testing.T) {
+	isolateConfig(t)
+	incremental := []string{"add-tag", "rm-tag", "add-depends", "rm-depends", "add-ref", "rm-ref"}
+	for _, command := range []string{"task.edit", "task.move", "task.get", "task.list"} {
+		t.Run(command, func(t *testing.T) {
+			result := runSuccess[struct{ Schema schema.CommandSchema }](t, "", "schema", command)
+			spec := result.Schema
+			if spec.Command != command || !spec.SupportsDryRun {
+				t.Fatalf("unexpected schema: %+v", spec)
+			}
+			params := make(map[string]schema.ParamSpec)
+			for _, p := range spec.Params {
+				params[p.Name] = p
+			}
+			examples := strings.Join(spec.Examples, "\n")
+			switch command {
+			case "task.edit", "task.move":
+				for _, name := range incremental {
+					p := params[name]
+					if p.Flag != "--"+name || !p.Repeatable || p.Required {
+						t.Errorf("missing repeatable --%s: %+v", name, p)
+					}
+				}
+				if params["note"].Flag != "--note" || !strings.Contains(spec.Endpoint, "PATCH /api/tasks/:code") || !strings.Contains(examples, "--note") {
+					t.Errorf("missing PATCH note support: %+v", spec)
+				}
+			case "task.get":
+				if p := params["code"]; !p.Positional || !p.Required || !p.Repeatable {
+					t.Errorf("expected repeatable positional code: %+v", p)
+				}
+				for _, endpoint := range []string{"GET /api/tasks/:code", "GET /api/tasks/batch", "POST /api/tasks/batch"} {
+					if !strings.Contains(spec.Endpoint, endpoint) {
+						t.Errorf("missing %s in %s", endpoint, spec.Endpoint)
+					}
+				}
+				if !strings.Contains(spec.CLI, "[code2 ...]") || !strings.Contains(examples, "T-001 T-002") {
+					t.Errorf("missing batch syntax: %+v", spec)
+				}
+			case "task.list":
+				if !params["codes"].Repeatable || params["codes"].Flag != "--codes" || params["include-detail"].Type != "boolean" ||
+					!strings.Contains(examples, "--include-detail") {
+					t.Errorf("missing detailed list flags: %+v", spec)
+				}
+			}
+		})
+	}
+}
+
+func TestTaskGetSingleAndBatch(t *testing.T) {
+	const first = `{"task":{"code":"T-002","detailMd":"Second spec"},"notes":[{"id":"n","content":"Reviewed"}]}`
+	const second = `{"task":{"code":"T-001","detailMd":"First spec"},"notes":[]}`
+	const batch = `{"items":[` + first + `,` + second + `],"notFound":["T-999"]}`
+	expectTaskRequests(t,
+		taskExchange{route: "GET /api/tasks/T-002", response: first},
+		taskExchange{route: "GET /api/tasks/batch", query: url.Values{"codes": {"T-002,T-001"}}, response: `{"items":[` + first + `,` + second + `]}`},
+		taskExchange{route: "GET /api/tasks/batch", query: url.Values{"codes": {"T-002,T-999,T-001"}}, response: batch},
+	)
+	for _, args := range [][]string{{"task", "get"}, {"task", "get", ", ", " "}} {
+		code, env, raw := runCLI(t, "", args...)
+		if code != output.ExitUsage || env.Error == nil || env.Error.Message != "task code is required" {
+			t.Fatalf("expected missing code error, got %d: %s", code, raw)
+		}
+	}
+	dr := runSuccess[client.DryRunRequest](t, "", "task", "get", " T-002 ", "t-002,", "--dry-run")
+	if dr.Method != "GET" || !strings.HasSuffix(dr.URL, "/api/tasks/T-002") {
+		t.Fatalf("expected a single request after deduplication: %+v", dr)
+	}
+	single := runSuccess[client.TaskDetailResponse](t, "", "task", "get", "T-002")
+	if single.Task.Code != "T-002" || len(single.Notes) != 1 || single.Notes[0].Content != "Reviewed" {
+		t.Fatalf("unexpected single task: %+v", single)
+	}
+	pair := runSuccess[client.TaskBatchResponse](t, "", "task", "get", "T-002", "T-001")
+	if len(pair.Items) != 2 || pair.NotFound == nil || len(pair.NotFound) != 0 {
+		t.Fatalf("unexpected pair: %+v", pair)
+	}
+	mixed := runSuccess[client.TaskBatchResponse](t, "", "task", "get", " T-002,T-999, t-002 ,T-001 ", "T-001")
+	if len(mixed.Items) != 2 || mixed.Items[0].Task.Code != "T-002" || mixed.Items[1].Task.Code != "T-001" ||
+		!slices.Equal(mixed.NotFound, []string{"T-999"}) {
+		t.Fatalf("unexpected batch order or missing codes: %+v", mixed)
+	}
+	var out bytes.Buffer
+	renderTaskBatch(&out, mixed)
+	parts := strings.Split(out.String(), "\n---\n")
+	if len(parts) != 2 || !strings.Contains(parts[0], "Second spec") || !strings.Contains(parts[0], "Reviewed") ||
+		!strings.Contains(parts[1], "First spec") || !strings.HasSuffix(parts[1], "Not found: T-999\n") {
+		t.Fatalf("unexpected batch display:\n%s", out.String())
+	}
+}
+
+func TestTaskGetBatchThresholdAndDryRun(t *testing.T) {
+	codes := make([]string, 31)
+	values := make([]any, len(codes))
+	for i := range codes {
+		codes[i] = fmt.Sprintf("T-%03d", i+1)
+		values[i] = codes[i]
+	}
+	query := strings.Join(codes[:30], ",")
+	body := map[string]any{"codes": values}
+	expectTaskRequests(t,
+		taskExchange{route: "GET /api/tasks/batch", query: url.Values{"codes": {query}}, response: `{"items":null,"notFound":null}`},
+		taskExchange{route: "POST /api/tasks/batch", body: body, response: `{"items":[],"notFound":["T-031"]}`},
+	)
+	args := []string{"task", "get", query, "t-001"}
+	get := runSuccess[client.DryRunRequest](t, "", append(args, "--dry-run")...)
+	if !get.DryRun || get.Method != "GET" || !strings.Contains(get.URL, "/api/tasks/batch?") || get.Query["codes"] != query || get.Body != nil {
+		t.Fatalf("unexpected GET preview: %+v", get)
+	}
+	empty := runSuccess[client.TaskBatchResponse](t, "", args...)
+	if empty.Items == nil || empty.NotFound == nil || len(empty.Items) != 0 || len(empty.NotFound) != 0 {
+		t.Fatalf("expected two empty arrays, got %#v", empty)
+	}
+	args = append(args, "T-031")
+	post := runSuccess[client.DryRunRequest](t, "", append(args, "--dry-run")...)
+	if !post.DryRun || post.Method != "POST" || !strings.HasSuffix(post.URL, "/api/tasks/batch") || len(post.Query) != 0 || !reflect.DeepEqual(post.Body, body) {
+		t.Fatalf("unexpected POST preview: %+v", post)
+	}
+	resp := runSuccess[client.TaskBatchResponse](t, "", args...)
+	if !slices.Equal(resp.NotFound, []string{"T-031"}) {
+		t.Fatalf("unexpected POST response: %+v", resp)
+	}
+}
+
+func TestTaskListCodesAndIncludeDetail(t *testing.T) {
+	const route = "GET /api/tasks"
+	const detailed = `{"tasks":[
+		{"code":"T-024","detailMd":"First spec","notes":[{"content":"Checked"}]},
+		{"code":"T-028","detailMd":"Second spec","notes":[{"content":"Approved"}]}
+	],"total":4,"hasMore":true}`
+	expectTaskRequests(t,
+		taskExchange{route: route, query: url.Values{"codes": {"T-024,T-028"}, "includeDetail": {"1"}}, response: detailed},
+		taskExchange{route: route, query: url.Values{"codes": {"T-024,T-028"}, "compact": {"1"}}, response: `{"tasks":[{"code":"T-024"}]}`},
+		taskExchange{route: route, response: `{"tasks":[{"code":"T-024","detailMd":"First spec"}]}`},
+	)
+	resp := runSuccess[client.TaskListResponse](t, "", "task", "list", "--codes", "T-024,T-028", "--include-detail")
+	if len(resp.Tasks) != 2 || resp.Tasks[0].DetailMd != "First spec" || len(resp.Tasks[0].Notes) != 1 ||
+		resp.Tasks[0].Notes[0].Content != "Checked" || len(resp.Tasks[1].Notes) != 1 || resp.Tasks[1].Notes[0].Content != "Approved" {
+		t.Fatalf("unexpected detailed list: %+v", resp)
+	}
+	var out bytes.Buffer
+	renderTaskList(&out, resp, true)
+	for _, text := range []string{"First spec", "Checked", "\n---\n", "Second spec", "Approved", "Showing 2 of 4"} {
+		if !strings.Contains(out.String(), text) {
+			t.Errorf("detailed display missing %q:\n%s", text, out.String())
+		}
+	}
+	compact := runSuccess[json.RawMessage](t, "", "task", "list", "--code", " T-024 ", "--codes", "T-028,T-024")
+	if bytes.Contains(compact, []byte(`"notes"`)) || bytes.Contains(compact, []byte(`"detailMd"`)) {
+		t.Fatalf("unexpected compact fields: %s", compact)
+	}
+	full := runSuccess[client.TaskListResponse](t, "", "task", "list", "--full")
+	if len(full.Tasks) != 1 || full.Tasks[0].DetailMd != "First spec" || full.Tasks[0].Notes != nil {
+		t.Fatalf("unexpected --full response: %+v", full)
+	}
+	out.Reset()
+	renderTaskList(&out, full, false)
+	if !strings.Contains(out.String(), "BUCKET") || strings.Contains(out.String(), "First spec") {
+		t.Fatalf("expected standard table:\n%s", out.String())
 	}
 }

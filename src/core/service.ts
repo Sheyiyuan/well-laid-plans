@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, sql } from "drizzle-orm";
+import type { DrizzleD1Database } from "drizzle-orm/d1";
 import type { SqlExecutor, SqlStatement } from "../db/init.js";
 import {
   projects,
@@ -10,6 +11,9 @@ import {
   type TaskRow,
 } from "../db/schema.js";
 import {
+  applyDependsOnPatch,
+  applyExternalRefsPatch,
+  applyTagPatch,
   buildTaskStateMap,
   compareArchivedTasks,
   compareTasks,
@@ -32,6 +36,7 @@ import {
   type TaskDepState,
 } from "./logic.js";
 import {
+  MAX_BATCH_TASK_CODES,
   MAX_IMPORT_NOTES,
   MAX_IMPORT_PROJECTS,
   MAX_IMPORT_TASKS,
@@ -44,13 +49,18 @@ import {
   type Digest,
   type EpicSummary,
   type ExportSnapshot,
+  type ExternalRef,
   type ImportSnapshotInput,
+  type IncrementalTaskInput,
   type Project,
   type SavedView,
   type Task,
+  type TaskBatchItem,
+  type TaskBatchResult,
   type TaskFilter,
   type TaskNote,
   type TaskSummary,
+  type TaskWithNotes,
   type UpdateSettingsInput,
   type UpdateTaskInput,
   type WorkspaceProbe,
@@ -122,6 +132,20 @@ export interface TaskListResult<T extends Task | TaskSummary = Task> {
   hasMore: boolean;
   tags: string[];
   epics: EpicSummary[];
+}
+
+interface TaskListOptions {
+  compact?: boolean;
+  includeNotes?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+// Pages and combined dependencies can exceed D1's per-statement parameter limit.
+function codeBindings(codes: string[]) {
+  return codes.length <= MAX_BATCH_TASK_CODES
+    ? codes
+    : sql`(SELECT value FROM json_each(${JSON.stringify(codes)}))`;
 }
 
 export class SlateService {
@@ -405,8 +429,23 @@ export class SlateService {
         archivedAt: tasks.archivedAt,
       })
       .from(tasks)
-      .where(inArray(sql`UPPER(${tasks.code})`, normalizedDeps));
+      .where(inArray(sql`UPPER(${tasks.code})`, codeBindings(normalizedDeps)));
     return buildTaskStateMap(depRows);
+  }
+
+  private async loadNotesByCode(codes: string[]): Promise<Map<string, TaskNote[]>> {
+    const rows = await this.db
+      .select()
+      .from(taskNotes)
+      .where(inArray(taskNotes.taskCode, codeBindings(codes)))
+      .orderBy(asc(taskNotes.createdAt));
+    const byCode = new Map<string, TaskNote[]>();
+    for (const row of rows) {
+      const notes = byCode.get(row.taskCode) ?? [];
+      notes.push(hydrateNote(row));
+      byCode.set(row.taskCode, notes);
+    }
+    return byCode;
   }
 
   private async loadAllHydratedTasks(): Promise<Task[]> {
@@ -423,15 +462,23 @@ export class SlateService {
 
   async listTasks(
     filter: TaskFilter,
-    opts?: { compact?: false; limit?: number; offset?: number },
+    opts: TaskListOptions & { compact?: false; includeNotes: true },
+  ): Promise<TaskListResult<TaskWithNotes>>;
+  async listTasks(
+    filter: TaskFilter,
+    opts?: TaskListOptions & { compact?: false },
   ): Promise<TaskListResult<Task>>;
   async listTasks(
     filter: TaskFilter,
-    opts: { compact: true; limit?: number; offset?: number },
+    opts: TaskListOptions & { includeNotes: true },
+  ): Promise<TaskListResult<Omit<TaskWithNotes, "detailMd">>>;
+  async listTasks(
+    filter: TaskFilter,
+    opts: TaskListOptions,
   ): Promise<TaskListResult<TaskSummary>>;
   async listTasks(
     filter: TaskFilter,
-    opts?: { compact?: boolean; limit?: number; offset?: number },
+    opts?: TaskListOptions,
   ): Promise<TaskListResult<Task | TaskSummary>> {
     await this.runAutoArchive();
     const needsDetailMd = !opts?.compact || Boolean(filter.q?.trim());
@@ -459,26 +506,65 @@ export class SlateService {
           ? matched.slice(offset)
           : matched;
     const hasMore = offset + sliced.length < total;
-    const resultTasks = opts?.compact
+    let resultTasks = opts?.compact
       ? sliced.map((task) => ("detailMd" in task ? toTaskSummary(task) : task))
       : sliced;
+
+    if (opts?.includeNotes && resultTasks.length > 0) {
+      const notes = await this.loadNotesByCode(resultTasks.map((task) => task.code));
+      resultTasks = resultTasks.map((task) => ({
+        ...task,
+        notes: notes.get(task.code) ?? [],
+      }));
+    }
 
     return { tasks: resultTasks, total, hasMore, tags, epics };
   }
 
-  async getTask(code: string): Promise<{ task: Task; notes: TaskNote[] } | null> {
+  async getTasksBatch(codes: readonly string[]): Promise<TaskBatchResult> {
+    const requested = new Map<string, string>();
+    for (const raw of codes) {
+      const code = raw.trim();
+      const key = code.toUpperCase();
+      if (!requested.has(key)) requested.set(key, code);
+    }
+    const normalizedCodes = [...requested.keys()];
+    const rows = await this.db
+      .select()
+      .from(tasks)
+      .where(inArray(sql`UPPER(${tasks.code})`, normalizedCodes));
+    if (!rows.length) return { items: [], notFound: [...requested.values()] };
+
+    const byCode = new Map(rows.map((row) => [row.code.toUpperCase(), row]));
+    const allDeps = rows.flatMap((row) => safeJsonParse<string[]>(row.dependsOnJson, []));
+    const [notes, stateByCode] = await Promise.all([
+      this.loadNotesByCode(rows.map((row) => row.code)),
+      this.loadDepStateMap(allDeps),
+    ]);
+    const result: TaskBatchResult = { items: [], notFound: [] };
+    for (const [key, code] of requested) {
+      const row = byCode.get(key);
+      if (row) {
+        result.items.push({
+          task: hydrateTask(row, stateByCode),
+          notes: notes.get(row.code) ?? [],
+        });
+      } else {
+        result.notFound.push(code);
+      }
+    }
+    return result;
+  }
+
+  async getTask(code: string): Promise<TaskBatchItem | null> {
     const target = await this.findTaskRowByCode(code);
     if (!target) {
       return null;
     }
 
     const dependsOn = dedupeStrings(safeJsonParse<string[]>(target.dependsOnJson, []));
-    const [noteRows, stateByCode] = await Promise.all([
-      this.db
-        .select()
-        .from(taskNotes)
-        .where(eq(taskNotes.taskCode, target.code))
-        .orderBy(asc(taskNotes.createdAt)),
+    const [notes, stateByCode] = await Promise.all([
+      this.loadNotesByCode([target.code]),
       this.loadDepStateMap(dependsOn),
     ]);
 
@@ -486,7 +572,7 @@ export class SlateService {
 
     return {
       task,
-      notes: noteRows.map(hydrateNote),
+      notes: notes.get(target.code) ?? [],
     };
   }
 
@@ -586,7 +672,24 @@ export class SlateService {
     throw new SlateError("Failed to allocate unique task code", 409);
   }
 
+  private async staleTaskError(row: TaskRow | null): Promise<SlateError> {
+    const deps = safeJsonParse<string[]>(row?.dependsOnJson, []);
+    const currentTask = row ? hydrateTask(row, await this.loadDepStateMap(deps)) : null;
+    return new SlateError("Task was modified by another client", 409, {
+      code: "CONFLICT_STALE_TASK",
+      details: { currentTask },
+    });
+  }
+
   async updateTask(code: string, patch: UpdateTaskInput): Promise<Task> {
+    const result = await this.updateTaskWithNote(code, patch);
+    return result.task;
+  }
+
+  async updateTaskWithNote(
+    code: string,
+    patch: UpdateTaskInput,
+  ): Promise<{ task: Task; note: TaskNote | null }> {
     const existing = await this.findTaskRowByCode(code);
     if (!existing) {
       throw new SlateError(`Task '${code}' not found`, 404);
@@ -594,15 +697,7 @@ export class SlateService {
 
     const expectedUpdatedAt = patch.expectedUpdatedAt;
     if (expectedUpdatedAt !== undefined && existing.updatedAt !== expectedUpdatedAt) {
-      const existingDeps = dedupeStrings(
-        safeJsonParse<string[]>(existing.dependsOnJson, []),
-      );
-      const stateByCode = await this.loadDepStateMap(existingDeps);
-      const currentTask = hydrateTask(existing, stateByCode);
-      throw new SlateError("Task was modified by another client", 409, {
-        code: "CONFLICT_STALE_TASK",
-        details: { currentTask },
-      });
+      throw await this.staleTaskError(existing);
     }
 
     if (patch.projectId !== undefined && patch.projectId !== existing.projectId) {
@@ -617,8 +712,7 @@ export class SlateService {
     }
 
     const now = nextMonotonicIso(existing.updatedAt);
-    const nextBucket = patch.bucket ?? existing.bucket;
-    let nextCompletedAt = existing.completedAt;
+    let nextCompletedAt: string | null | undefined;
     if (patch.bucket !== undefined) {
       if (patch.bucket === "done" && existing.bucket !== "done") {
         nextCompletedAt = now;
@@ -627,94 +721,96 @@ export class SlateService {
       }
     }
 
-    let nextArchivedAt = existing.archivedAt ?? null;
+    let nextArchivedAt: string | null | undefined;
     if (patch.archived !== undefined) {
       nextArchivedAt = patch.archived ? (existing.archivedAt ?? now) : null;
     }
 
-    const updatedRow = {
-      ...existing,
-      projectId: patch.projectId ?? existing.projectId,
-      title: patch.title !== undefined ? patch.title.trim() : existing.title,
-      bucket: nextBucket,
-      type: patch.type ?? existing.type,
-      priority: patch.priority ?? existing.priority,
-      urgency: patch.urgency ?? existing.urgency,
-      sortOrder: patch.sortOrder ?? existing.sortOrder,
-      epic: patch.epic !== undefined ? (patch.epic ? patch.epic.trim() : null) : existing.epic,
-      tagsJson:
-        patch.tags !== undefined
-          ? JSON.stringify(dedupeStrings(patch.tags))
-          : existing.tagsJson,
-      dependsOnJson:
-        patch.dependsOn !== undefined
-          ? JSON.stringify(
-              dedupeStrings(patch.dependsOn).filter(
-                (dep) => dep.toUpperCase() !== existing.code.toUpperCase(),
-              ),
-            )
-          : existing.dependsOnJson,
-      externalRefsJson:
-        patch.externalRefs !== undefined
-          ? JSON.stringify(patch.externalRefs)
-          : existing.externalRefsJson,
-      nextAction: patch.nextAction !== undefined ? patch.nextAction : existing.nextAction,
-      detailMd: patch.detailMd !== undefined ? patch.detailMd : existing.detailMd,
-      updatedAt: now,
-      completedAt: nextCompletedAt,
-      archivedAt: nextArchivedAt,
-    };
+    let tags = patch.tags && dedupeStrings(patch.tags);
+    if (patch.addTags || patch.removeTags) {
+      tags = applyTagPatch(
+        safeJsonParse<string[]>(existing.tagsJson, []),
+        patch.addTags,
+        patch.removeTags,
+      );
+    }
+    let dependsOn = patch.dependsOn && dedupeStrings(patch.dependsOn).filter(
+      (dep) => dep.toUpperCase() !== existing.code.toUpperCase(),
+    );
+    if (patch.addDependsOn || patch.removeDependsOn) {
+      dependsOn = applyDependsOnPatch(
+        safeJsonParse<string[]>(existing.dependsOnJson, []),
+        existing.code,
+        patch.addDependsOn,
+        patch.removeDependsOn,
+      );
+    }
+    let externalRefs = patch.externalRefs;
+    if (patch.addExternalRefs || patch.removeExternalRefs) {
+      externalRefs = applyExternalRefsPatch(
+        safeJsonParse<ExternalRef[]>(existing.externalRefsJson, []),
+        patch.addExternalRefs,
+        patch.removeExternalRefs,
+      );
+    }
 
     const whereClause =
       expectedUpdatedAt !== undefined
         ? and(eq(tasks.id, existing.id), eq(tasks.updatedAt, expectedUpdatedAt))
         : eq(tasks.id, existing.id);
 
-    const updatedRows = await this.db
+    const update = this.db
       .update(tasks)
       .set({
-        projectId: updatedRow.projectId,
-        title: updatedRow.title,
-        bucket: updatedRow.bucket,
-        type: updatedRow.type,
-        priority: updatedRow.priority,
-        urgency: updatedRow.urgency,
-        sortOrder: updatedRow.sortOrder,
-        epic: updatedRow.epic,
-        tagsJson: updatedRow.tagsJson,
-        dependsOnJson: updatedRow.dependsOnJson,
-        externalRefsJson: updatedRow.externalRefsJson,
-        nextAction: updatedRow.nextAction,
-        detailMd: updatedRow.detailMd,
-        updatedAt: updatedRow.updatedAt,
-        completedAt: updatedRow.completedAt,
-        archivedAt: updatedRow.archivedAt,
+        projectId: patch.projectId,
+        title: patch.title?.trim(),
+        bucket: patch.bucket,
+        type: patch.type,
+        priority: patch.priority,
+        urgency: patch.urgency,
+        sortOrder: patch.sortOrder,
+        epic: patch.epic ? patch.epic.trim() : patch.epic,
+        tagsJson: JSON.stringify(tags),
+        dependsOnJson: JSON.stringify(dependsOn),
+        externalRefsJson: JSON.stringify(externalRefs),
+        nextAction: patch.nextAction,
+        detailMd: patch.detailMd,
+        updatedAt: now,
+        completedAt: nextCompletedAt,
+        archivedAt: nextArchivedAt,
       })
       .where(whereClause)
       .returning();
 
-    if (updatedRows.length === 0) {
+    let updatedRows: TaskRow[];
+    let note: TaskNote | null = null;
+    const content = patch.note?.trim();
+    if (content) {
+      // Both SQLite drivers support transactional batches with RETURNING results.
+      // changes() gates the insert on the immediately preceding guarded UPDATE.
+      const db = this.db as SlateDb & Pick<DrizzleD1Database, "batch">;
+      const insert = db.insert(taskNotes).select(sql`
+        SELECT ${crypto.randomUUID()}, ${existing.code}, ${content}, ${now}
+        WHERE changes() = 1
+      `).returning();
+      const [rows, notes] = await db.batch([update, insert]);
+      updatedRows = rows;
+      note = notes[0] ? hydrateNote(notes[0]) : null;
+    } else {
+      updatedRows = await update;
+    }
+
+    const persistedRow = updatedRows[0];
+    if (!persistedRow) {
       const latest = await this.findTaskRowByCode(existing.code);
       if (!latest) {
         throw new SlateError(`Task '${code}' not found`, 404);
       }
-      const latestDeps = dedupeStrings(
-        safeJsonParse<string[]>(latest.dependsOnJson, []),
-      );
-      const stateByCode = await this.loadDepStateMap(latestDeps);
-      const currentTask = hydrateTask(latest, stateByCode);
-      throw new SlateError("Task was modified by another client", 409, {
-        code: "CONFLICT_STALE_TASK",
-        details: { currentTask },
-      });
+      throw await this.staleTaskError(latest);
     }
-
-    const persistedRow = updatedRows[0];
-    const finalDeps = dedupeStrings(
-      safeJsonParse<string[]>(persistedRow.dependsOnJson, []),
-    );
+    const finalDeps = safeJsonParse<string[]>(persistedRow.dependsOnJson, []);
     const stateByCode = await this.loadDepStateMap(finalDeps);
-    return hydrateTask(persistedRow, stateByCode);
+    return { task: hydrateTask(persistedRow, stateByCode), note };
   }
 
   async archiveTask(code: string, archived = true): Promise<Task> {
@@ -727,21 +823,15 @@ export class SlateService {
     nextAction?: string,
     noteContent?: string,
     expectedUpdatedAt?: string,
+    incremental?: IncrementalTaskInput,
   ): Promise<{ task: Task; note: TaskNote | null }> {
-    const task = await this.updateTask(code, {
+    return this.updateTaskWithNote(code, {
+      ...incremental,
       bucket,
-      ...(nextAction !== undefined ? { nextAction } : {}),
-      ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
+      nextAction,
+      note: noteContent,
+      expectedUpdatedAt,
     });
-
-    let note: TaskNote | null = null;
-    let finalTask = task;
-    if (noteContent && noteContent.trim()) {
-      note = await this.addNote(task.code, noteContent.trim());
-      finalTask = { ...task, updatedAt: note.createdAt };
-    }
-
-    return { task: finalTask, note };
   }
 
   async deleteTask(code: string): Promise<void> {

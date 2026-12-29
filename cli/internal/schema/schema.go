@@ -46,6 +46,19 @@ type CommandSummary struct {
 	Summary        string `json:"summary"`
 }
 
+const taskPatchEndpoint = "PATCH /api/tasks/:code (legacy servers may also need POST /api/tasks/:code/notes for --note)"
+
+var taskPatchParams = []ParamSpec{
+	{Name: "add-tag", Flag: "--add-tag", Type: "string[]", Repeatable: true, Description: "Add tags (comma-separated or repeated, alias --add-tags)"},
+	{Name: "rm-tag", Flag: "--rm-tag", Type: "string[]", Repeatable: true, Description: "Remove tags (comma-separated or repeated, alias --rm-tags)"},
+	{Name: "add-depends", Flag: "--add-depends", Type: "string[]", Repeatable: true, Description: "Add dependencies (comma-separated or repeated, alias --add-depends-on)"},
+	{Name: "rm-depends", Flag: "--rm-depends", Type: "string[]", Repeatable: true, Description: "Remove dependencies (comma-separated or repeated, alias --rm-depends-on)"},
+	{Name: "add-ref", Flag: "--add-ref", Type: "string", Repeatable: true, Description: "Add one label or label=url per flag (commas preserved, alias --add-refs)"},
+	{Name: "rm-ref", Flag: "--rm-ref", Type: "string", Repeatable: true, Description: "Remove one reference by label or URL per flag (commas preserved, alias --rm-refs)"},
+	{Name: "note", Flag: "--note", Type: "string", Description: "Append a non-empty progress note with the update (pass '-' for stdin)"},
+	{Name: "expected-updated-at", Flag: "--expected-updated-at", Type: "string", Description: "Reject the update and note if task.updatedAt has changed"},
+}
+
 var registry = []CommandSchema{
 	{
 		Command:        "login.add",
@@ -219,10 +232,11 @@ var registry = []CommandSchema{
 		Command:        "task.list",
 		CLI:            "wlp task list",
 		Risk:           "read",
-		Summary:        "Query tasks with filters (compact mode by default, omitting detailMd to save tokens)",
+		Summary:        "Filter tasks by code or other fields, compact by default",
 		Endpoint:       "GET /api/tasks",
 		SupportsDryRun: true,
 		Params: []ParamSpec{
+			{Name: "codes", Flag: "--codes", Type: "string[]", Required: false, Repeatable: true, Description: "Filter by task codes (comma-separated or repeated, alias --code)"},
 			{Name: "project", Flag: "--project", Type: "string", Required: false, Description: "Filter by project ID (comma-separated)"},
 			{Name: "bucket", Flag: "--bucket", Type: "string", Required: false, Enum: Buckets, Description: "Filter by workflow bucket (comma-separated)"},
 			{Name: "tag", Flag: "--tag", Type: "string", Required: false, Repeatable: true, Description: "Filter by tag(s) (AND intersection; comma-separated or repeatable)"},
@@ -237,27 +251,30 @@ var registry = []CommandSchema{
 			{Name: "updated-since", Flag: "--updated-since", Type: "string", Required: false, Description: "Only tasks updated at or after ISO-8601 timestamp"},
 			{Name: "limit", Flag: "--limit", Type: "integer", Required: false, Description: "Limit number of returned tasks (server-side pagination)"},
 			{Name: "offset", Flag: "--offset", Type: "integer", Required: false, Default: 0, Description: "Number of matched tasks to skip for pagination"},
-			{Name: "full", Flag: "--full", Type: "boolean", Required: false, Default: false, Description: "Include detailMd in list response (disables compact=1)"},
+			{Name: "full", Flag: "--full", Type: "boolean", Required: false, Default: false, Description: "Include detailMd without requesting notes"},
+			{Name: "include-detail", Flag: "--include-detail", Type: "boolean", Required: false, Default: false, Description: "Include detailMd and notes on each task (disables compact mode)"},
 		},
 		Examples: []string{
 			"wlp task list --bucket ready --unblocked",
+			"wlp task list --codes T-024,T-028 --include-detail",
 			"wlp task list --priority P0,P1 --quadrant Q1 --limit 20 --offset 0 --json",
 			"wlp task list --archived only",
 		},
 	},
 	{
 		Command:        "task.get",
-		CLI:            "wlp task get <code>",
+		CLI:            "wlp task get <code1> [code2 ...]",
 		Risk:           "read",
-		Summary:        "Fetch full task details including detailMd and timestamped notes",
-		Endpoint:       "GET /api/tasks/:code",
+		Summary:        "Fetch details and notes for one task or an ordered batch",
+		Endpoint:       "GET /api/tasks/:code, GET /api/tasks/batch?codes=... (2-30 codes), POST /api/tasks/batch (over 30 codes)",
 		SupportsDryRun: true,
 		Params: []ParamSpec{
-			{Name: "code", Positional: true, Type: "string", Required: true, Description: "Task code (e.g. T-001)"},
+			{Name: "code", Positional: true, Type: "string", Required: true, Repeatable: true, Description: "Space- or comma-separated task codes, deduplicated case-insensitively. Batches return items and notFound."},
 		},
 		Examples: []string{
 			"wlp task get T-001",
-			"wlp task get T-001 --json",
+			"wlp task get T-001 T-002",
+			"wlp task get T-001,T-002 --json",
 		},
 	},
 	{
@@ -292,10 +309,10 @@ var registry = []CommandSchema{
 		Command:        "task.edit",
 		CLI:            "wlp task edit <code>",
 		Risk:           "write",
-		Summary:        "Partially update task fields; only flags explicitly provided are sent",
-		Endpoint:       "PATCH /api/tasks/:code",
+		Summary:        "Update selected fields, add or remove list items, or append a note",
+		Endpoint:       taskPatchEndpoint,
 		SupportsDryRun: true,
-		Params: []ParamSpec{
+		Params: append([]ParamSpec{
 			{Name: "code", Positional: true, Type: "string", Required: true, Description: "Task code to update (e.g. T-001)"},
 			{Name: "title", Flag: "--title", Type: "string", Required: false, Description: "Updated task title"},
 			{Name: "project", Flag: "--project", Type: "string", Required: false, Description: "Move task to another project ID"},
@@ -304,16 +321,18 @@ var registry = []CommandSchema{
 			{Name: "priority", Flag: "--priority", Type: "string", Required: false, Enum: Priorities, Description: "Updated importance priority"},
 			{Name: "urgency", Flag: "--urgency", Type: "string", Required: false, Enum: Urgencies, Description: "Updated time urgency"},
 			{Name: "epic", Flag: "--epic", Type: "string", Required: false, Description: "Updated epic name (pass \"\" to clear)"},
-			{Name: "tags", Flag: "--tags", Type: "string[]", Required: false, Repeatable: true, Description: "Replace tags (comma-separated; pass \"\" to clear)"},
-			{Name: "depends", Flag: "--depends", Type: "string[]", Required: false, Repeatable: true, Description: "Replace dependsOn list (comma-separated; pass \"\" to clear)"},
-			{Name: "ref", Flag: "--ref", Type: "string", Required: false, Repeatable: true, Description: "Replace externalRefs in label=url format (repeatable; pass \"\" to clear)"},
+			{Name: "tags", Flag: "--tags", Type: "string[]", Required: false, Repeatable: true, Description: "Replace tags (CSV, \"\" clears). Incompatible with --add-tag and --rm-tag"},
+			{Name: "depends", Flag: "--depends", Type: "string[]", Required: false, Repeatable: true, Description: "Replace dependencies (CSV, \"\" clears). Incompatible with --add-depends and --rm-depends"},
+			{Name: "ref", Flag: "--ref", Type: "string", Required: false, Repeatable: true, Description: "Replace references (repeat label=url, \"\" clears). Incompatible with --add-ref and --rm-ref"},
 			{Name: "next", Flag: "--next", Type: "string", Required: false, Description: "Updated nextAction"},
-			{Name: "detail", Flag: "--detail", Type: "string", Required: false, Description: "Replace detailMd; pass '-' to read from stdin"},
+			{Name: "detail", Flag: "--detail", Type: "string", Required: false, Description: "Replace detailMd (pass '-' for stdin unless using --note -)"},
 			{Name: "sort-order", Flag: "--sort-order", Type: "integer", Required: false, Description: "Updated sortOrder integer"},
-			{Name: "expected-updated-at", Flag: "--expected-updated-at", Type: "string", Required: false, Description: "Optional optimistic concurrency guard (task.updatedAt); fails with conflict if modified concurrently"},
-		},
+		}, taskPatchParams...),
 		Examples: []string{
 			"wlp task edit T-001 --priority P0 --urgency urgent",
+			"wlp task edit T-001 --add-tag cli,docs --rm-tag triage --note \"Scope confirmed\"",
+			"wlp task edit T-001 --add-depends T-002 --rm-depends T-003 --add-ref PRD=https://example.com/spec --rm-ref Draft",
+			"wlp task edit T-001 --note - < progress.txt",
 			"wlp task edit T-001 --depends \"\" --bucket ready",
 			"wlp task edit T-001 --detail - < updated.md",
 			"wlp task edit T-001 --next \"Verify fix\" --expected-updated-at 2026-01-01T00:00:00.000Z",
@@ -323,19 +342,18 @@ var registry = []CommandSchema{
 		Command:        "task.move",
 		CLI:            "wlp task move <code>",
 		Risk:           "write",
-		Summary:        "Move a task to another bucket, optionally updating nextAction and appending a progress note",
-		Endpoint:       "PATCH /api/tasks/:code (+ POST /api/tasks/:code/notes if --note set)",
+		Summary:        "Move a task, optionally updating lists and next action or appending a note in the same PATCH",
+		Endpoint:       taskPatchEndpoint,
 		SupportsDryRun: true,
-		Params: []ParamSpec{
+		Params: append([]ParamSpec{
 			{Name: "code", Positional: true, Type: "string", Required: true, Description: "Task code (e.g. T-001)"},
 			{Name: "bucket", Flag: "--bucket", Type: "string", Required: true, Enum: Buckets, Description: "Target workflow bucket"},
 			{Name: "next", Flag: "--next", Type: "string", Required: false, Description: "Updated nextAction"},
-			{Name: "note", Flag: "--note", Type: "string", Required: false, Description: "Progress note to append after moving (pass '-' for stdin)"},
-			{Name: "expected-updated-at", Flag: "--expected-updated-at", Type: "string", Required: false, Description: "Optional optimistic concurrency guard (task.updatedAt); fails with conflict if modified concurrently"},
-		},
+		}, taskPatchParams...),
 		Examples: []string{
 			"wlp task move T-001 --bucket in_progress --next \"Implement retry middleware\"",
-			"wlp task move T-001 --bucket done --note \"Merged in MR #42 and verified on staging\"",
+			"wlp task move T-001 --bucket watch --add-depends T-002 --add-tag blocked",
+			"wlp task move T-001 --bucket done --add-ref MR=https://example.com/mr/42 --rm-tag blocked --rm-depends T-002 --note \"Verified on staging\"",
 		},
 	},
 	{

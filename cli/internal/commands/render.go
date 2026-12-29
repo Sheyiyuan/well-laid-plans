@@ -92,15 +92,28 @@ func renderProject(w io.Writer, p client.Project) {
 	fmt.Fprintf(w, "Project %s (%s) created: %s [color=%s]\n", p.ID, p.Prefix, p.Name, p.Color)
 }
 
-func renderTaskList(w io.Writer, resp client.TaskListResponse) {
+func renderTaskList(w io.Writer, resp client.TaskListResponse, includeDetail bool) {
 	if len(resp.Tasks) == 0 {
 		fmt.Fprintln(w, "No tasks matched.")
 		return
 	}
+	if includeDetail {
+		for i, task := range resp.Tasks {
+			renderTaskDetailItem(w, i, client.TaskDetailResponse{Task: task, Notes: task.Notes})
+		}
+	} else {
+		renderTaskTable(w, resp.Tasks)
+	}
+	if resp.HasMore {
+		fmt.Fprintf(w, "\nShowing %d of %d matched tasks.\n", len(resp.Tasks), resp.Total)
+	}
+}
+
+func renderTaskTable(w io.Writer, tasks []client.Task) {
 	tbl := &output.Table{
 		Headers: []string{"CODE", "BUCKET", "PRI", "URG", "QUAD", "TYPE", "BLK", "TITLE", "NEXT"},
 	}
-	for _, t := range resp.Tasks {
+	for _, t := range tasks {
 		blk := "-"
 		if t.IsBlocked {
 			blk = "yes"
@@ -125,9 +138,6 @@ func renderTaskList(w io.Writer, resp client.TaskListResponse) {
 		})
 	}
 	tbl.Render(w)
-	if resp.HasMore {
-		fmt.Fprintf(w, "\nShowing %d of %d matched tasks.\n", len(resp.Tasks), resp.Total)
-	}
 }
 
 func renderTaskSummary(w io.Writer, action string, t client.Task) {
@@ -138,6 +148,22 @@ func renderTaskSummary(w io.Writer, action string, t client.Task) {
 	if t.ArchivedAt != nil && *t.ArchivedAt != "" {
 		fmt.Fprintf(w, "ArchivedAt: %s\n", *t.ArchivedAt)
 	}
+}
+
+func renderTaskBatch(w io.Writer, resp client.TaskBatchResponse) {
+	for i, item := range resp.Items {
+		renderTaskDetailItem(w, i, item)
+	}
+	if len(resp.NotFound) > 0 {
+		fmt.Fprintf(w, "Not found: %s\n", strings.Join(resp.NotFound, ", "))
+	}
+}
+
+func renderTaskDetailItem(w io.Writer, index int, detail client.TaskDetailResponse) {
+	if index > 0 {
+		fmt.Fprintln(w, "---")
+	}
+	renderTaskDetail(w, detail)
 }
 
 func renderTaskDetail(w io.Writer, detail client.TaskDetailResponse) {

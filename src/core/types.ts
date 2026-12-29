@@ -116,6 +116,24 @@ export interface TaskNote {
   createdAt: string;
 }
 
+export type TaskWithNotes = Task & { notes: TaskNote[] };
+
+export interface TaskBatchItem {
+  task: Task;
+  notes: TaskNote[];
+}
+
+export interface TaskBatchResult {
+  items: TaskBatchItem[];
+  notFound: string[];
+}
+
+export const MAX_BATCH_TASK_CODES = 100;
+
+export const BatchGetTasksSchema = z.object({
+  codes: z.array(z.string().trim().min(1)).min(1).max(MAX_BATCH_TASK_CODES),
+});
+
 export interface SavedViewFilters {
   projectId?: string[];
   bucket?: Bucket[];
@@ -163,6 +181,7 @@ export interface WorkspaceProbe {
 }
 
 export interface TaskFilter {
+  codes?: string[];
   projectId?: string[];
   bucket?: Bucket[];
   tags?: string[];
@@ -224,7 +243,20 @@ export const CreateTaskSchema = z.object({
 });
 export type CreateTaskInput = z.infer<typeof CreateTaskSchema>;
 
-export const UpdateTaskSchema = z.object({
+const PatchStrings = z.array(z.string().trim().min(1)).optional();
+
+export const IncrementalTaskSchema = z.object({
+  addTags: PatchStrings,
+  removeTags: PatchStrings,
+  addDependsOn: PatchStrings,
+  removeDependsOn: PatchStrings,
+  addExternalRefs: z.array(ExternalRefSchema).optional(),
+  removeExternalRefs: PatchStrings,
+});
+export type IncrementalTaskInput = z.infer<typeof IncrementalTaskSchema>;
+
+export const TaskEditSchema = z.object({
+  ...IncrementalTaskSchema.shape,
   projectId: z.string().trim().min(1).optional(),
   title: z.string().trim().min(1).max(300).optional(),
   bucket: BucketSchema.optional(),
@@ -233,8 +265,8 @@ export const UpdateTaskSchema = z.object({
   urgency: UrgencySchema.optional(),
   sortOrder: z.number().int().optional(),
   epic: z.string().trim().min(1).nullable().optional(),
-  tags: z.array(z.string().trim().min(1)).optional(),
-  dependsOn: z.array(z.string().trim().min(1)).optional(),
+  tags: PatchStrings,
+  dependsOn: PatchStrings,
   externalRefs: z.array(ExternalRefSchema).optional(),
   nextAction: z
     .string()
@@ -246,9 +278,32 @@ export const UpdateTaskSchema = z.object({
     .nullable()
     .optional()
     .transform((v) => (v === null ? "" : v)),
-  archived: z.boolean().optional(),
+  note: z.string().trim().min(1).optional(),
   expectedUpdatedAt: z.string().trim().min(1).optional(),
 });
+
+export function validateTaskListPatch(
+  patch: z.infer<typeof TaskEditSchema>,
+  ctx: z.RefinementCtx,
+): void {
+  for (const [field, add, remove] of [
+    ["tags", "addTags", "removeTags"],
+    ["dependsOn", "addDependsOn", "removeDependsOn"],
+    ["externalRefs", "addExternalRefs", "removeExternalRefs"],
+  ] as const) {
+    if (patch[field] !== undefined && (patch[add] !== undefined || patch[remove] !== undefined)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [field],
+        message: `${field} cannot be combined with ${add} or ${remove}`,
+      });
+    }
+  }
+}
+
+export const UpdateTaskSchema = TaskEditSchema.extend({
+  archived: z.boolean().optional(),
+}).superRefine(validateTaskListPatch);
 export type UpdateTaskInput = z.infer<typeof UpdateTaskSchema>;
 
 export const CreateNoteSchema = z.object({

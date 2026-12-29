@@ -47,8 +47,19 @@ Minimize token usage by reading top-down:
 
 1. **Discover or create projects**: `wlp project list` to learn valid `projectId` values, or `wlp project add --name "<name>" [--prefix <P>] [--color <#hex>]` to create one.
 2. **Board overview first**: `wlp digest [--project <id>]` gives bucket counts, active quadrant counts, blocked count, and the top recommended unblocked `ready` task summary.
-3. **Filtered compact list**: `wlp task list` sends `compact=1` by default (omits `detailMd`). Narrow and paginate with `--project`, `--bucket`, `--quadrant`, `--priority`, `--unblocked`, `--tag`, `--epic`, `--q`, `--limit N`, `--offset N`.
-4. **Full detail only on target items**: `wlp task get <code>` fetches `detailMd` and timestamped `notes`.
+3. **Filter and paginate.** `wlp task list` sends `compact=1` by default and omits `detailMd` and `notes`. Narrow the list with `--codes`, `--project`, `--bucket`, `--quadrant`, `--priority`, `--unblocked`, `--tag`, `--epic`, `--q`, `--limit N` and `--offset N`.
+4. **Fetch details for the selected tasks.** Use `get` for specific codes in request order. Use `list` to combine codes with other filters or pagination.
+
+```bash
+wlp task get T-001
+wlp task get T-001 T-002
+wlp task get T-001,T-002
+wlp task list --codes T-024,T-028 --include-detail
+```
+
+- `get` ignores duplicate codes regardless of case and keeps the first occurrence. One distinct code returns `data.task` and `data.notes`. Multiple codes return ordered `data.items` entries with `task` and `notes`. Check `data.notFound` even on success. Missing codes in a batch do not cause an error.
+- Batch reads use GET for 2–30 codes and POST for larger batches. Both are read-only.
+- `list --codes` (alias `--code`) accepts repeated flags and comma-separated codes. `--full` requests Markdown details. `--include-detail` requests both Markdown and notes on each task in `data.tasks` and prints them in a terminal.
 
 ## 3. Domain Semantics Reference
 
@@ -79,7 +90,7 @@ Each entry in `dependsOn` is either:
 - **Internal task code** (e.g. `T-017`): blocks the task until `T-017` reaches `done`. If `T-017` is archived without completion, it appears in `cancelledDeps` and no longer blocks.
 - **External blocker free text** (e.g. `Waiting for product sign-off`): blocks until explicitly removed from `dependsOn`.
 
-When a task is blocked, set `--bucket watch` and record concrete blockers in `--depends`.
+When a task becomes blocked, use `wlp task move T-001 --bucket watch --add-depends T-017` to record the blocker while keeping existing dependencies.
 
 ### Archive vs. Delete Guardrail
 
@@ -89,13 +100,24 @@ When a task is blocked, set `--bucket watch` and record concrete blockers in `--
 
 ### Editing Tasks & Optimistic Concurrency (`wlp task edit` / `wlp task move`)
 
-- `wlp task edit <code>` sends only the flags you explicitly pass.
-- **Important — list flags replace rather than append**: Passing `--tags`, `--depends`, or `--ref` **replaces the entire list** on the task (passing `""` clears it). If you want to add or remove a single tag, dependency, or reference without losing existing ones, run `wlp task get <code>` first and pass the full desired list.
-- **Optimistic concurrency (`--expected-updated-at <iso>`)**: Both `wlp task edit` and `wlp task move` accept an optional `--expected-updated-at` timestamp (the `updatedAt` value obtained from `wlp task get`, `wlp task list`, or the previous mutation response — `task move --note` and `task note` also advance and return the latest `updatedAt` / `taskUpdatedAt`). When supplied, the server rejects stale concurrent writes with HTTP `409` (`error.type == "conflict"`, `error.details.code == "CONFLICT_STALE_TASK"`, and `error.details.currentTask` containing the latest server state; for `task move`, no note is appended on conflict). On a `conflict` error, re-read via `wlp task get <code>`, merge your changes with the latest state, and retry with the updated `updatedAt`.
+`task edit` sends only the fields you specify. Both `edit` and `move` can add and remove items while preserving the rest of each list.
+
+| List | Add | Remove | Replace on `edit` |
+| --- | --- | --- | --- |
+| Tags | `--add-tag` | `--rm-tag` | `--tags` |
+| Dependencies | `--add-depends` | `--rm-depends` | `--depends` |
+| References | `--add-ref "label=url"` | `--rm-ref "label"` or `--rm-ref "url"` | `--ref` |
+
+- Repeat any incremental flag. Tags and dependencies also accept comma-separated values. Pass each reference separately so commas in labels and URLs stay intact. The aliases are `--add-tags`, `--rm-tags`, `--add-depends-on`, `--rm-depends-on`, `--add-refs` and `--rm-refs`.
+- **Choose one mode per list.** You can add and remove items in one command. A replacement flag conflicts with either incremental flag in the same row. Pass `""` to a replacement flag to clear the entire list. Incremental values must be non-empty.
+- **List changes are idempotent.** Adding an existing item or removing a missing item leaves that list unchanged. Notes are append-only. Check the latest notes before retrying a command whose result is uncertain.
+- **Guard concurrent edits.** Pass `--expected-updated-at <iso>` with the latest `task.updatedAt` from a read or update. A standalone `task note` returns `taskUpdatedAt`. A stale edit or move returns HTTP `409` with `error.type == "conflict"`, `error.details.code == "CONFLICT_STALE_TASK"` and `error.details.currentTask`. No note is appended on conflict. Review the latest task, merge your changes and retry with its timestamp.
 
 ### Progress Notes vs. Detail Markdown
 
 - **Prefer `wlp task note <code> <content>`** for incremental updates, investigation logs, PR/MR links, and status changes. Notes are append-only and timestamped.
+- Use `--note` with `edit` or `move` to append a note in the same PATCH. A note alone is a valid edit. The result includes `data.task` with its latest `updatedAt` and `data.note`. Pass `--note -` for stdin. Only one of `--detail` and `--note` can read stdin at a time.
+- `--dry-run` previews one PATCH. Updated servers apply the task changes and note atomically. If an older server succeeds without returning the note, the CLI posts it separately. If that second request fails, the task may already have changed.
 - Reserve `detailMd` (`--detail`) for structured specifications, acceptance criteria, or background context. Avoid rewriting long `detailMd` just to record a status update.
 
 ## 4. Common Workflows
@@ -129,13 +151,18 @@ wlp task list --bucket in_progress,ready --unblocked --limit 20
 
 # Inspect blocked tasks to check if blockers cleared
 wlp task list --bucket watch
+wlp task get T-012 T-017
+
+# Record the decision and remove the resolved dependency
+wlp task edit T-012 --rm-depends T-017 --add-tag review --note "API approved"
 
 # Move task forward with updated nextAction and progress note in one command
 wlp task move T-012 --bucket in_progress --next "Write unit tests for token cache" \
   --note "Root cause confirmed; patch branch created"
 
 # Complete and optionally archive
-wlp task move T-012 --bucket done --note "Merged in MR #108 and verified"
+wlp task move T-012 --bucket done --add-ref "MR=https://example.com/mr/108" \
+  --rm-tag review --note "Merged in MR #108 and verified"
 wlp task archive T-012
 ```
 

@@ -62,6 +62,7 @@ type Task struct {
 	ExternalRefs  []ExternalRef `json:"externalRefs"`
 	NextAction    string        `json:"nextAction"`
 	DetailMd      string        `json:"detailMd,omitempty"`
+	Notes         []TaskNote    `json:"notes,omitempty"`
 	IsBlocked     bool          `json:"isBlocked"`
 	CreatedAt     string        `json:"createdAt"`
 	UpdatedAt     string        `json:"updatedAt"`
@@ -116,8 +117,14 @@ type TaskDetailResponse struct {
 	Notes []TaskNote `json:"notes"`
 }
 
+type TaskBatchResponse struct {
+	Items    []TaskDetailResponse `json:"items"`
+	NotFound []string             `json:"notFound"`
+}
+
 type TaskResponse struct {
-	Task Task `json:"task"`
+	Task Task      `json:"task"`
+	Note *TaskNote `json:"note,omitempty"`
 }
 
 type NoteResponse struct {

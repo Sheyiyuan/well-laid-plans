@@ -15,11 +15,13 @@ import { parseCsvParam } from "./core/logic.js";
 import { SlateError, SlateService } from "./core/service.js";
 import {
   BUCKETS,
+  BatchGetTasksSchema,
   CreateNoteSchema,
   CreateProjectSchema,
   CreateTaskSchema,
   CreateViewSchema,
   ImportSnapshotSchema,
+  MAX_BATCH_TASK_CODES,
   PRIORITIES,
   QUADRANTS,
   TASK_TYPES,
@@ -207,17 +209,7 @@ function parseOptionalIntParam(
 
 function parseMultiCsvParam(values: string[] | undefined): string[] | undefined {
   if (!values || values.length === 0) return undefined;
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const v of values) {
-    for (const part of v.split(",")) {
-      const trimmed = part.trim();
-      if (trimmed && !seen.has(trimmed)) {
-        seen.add(trimmed);
-        out.push(trimmed);
-      }
-    }
-  }
+  const out = values.flatMap((value) => parseCsvParam(value) ?? []);
   return out.length > 0 ? out : undefined;
 }
 
@@ -226,11 +218,26 @@ function parseTagQuery(c: Context): string[] | undefined {
     ...(c.req.queries("tag") ?? []),
     ...(c.req.queries("tags") ?? []),
   ];
-  return parseMultiCsvParam(combined);
+  const tags = parseMultiCsvParam(combined);
+  return tags && [...new Set(tags)];
+}
+
+function parseCodeQuery(c: Context): string[] | undefined {
+  const codes = c.req.queries("codes");
+  const code = c.req.queries("code");
+  if (!codes || !code) return parseMultiCsvParam(codes ?? code);
+
+  // Keep the original request order when the two aliases are interleaved.
+  const values: string[] = [];
+  new URL(c.req.url).searchParams.forEach((value, key) => {
+    if (key === "codes" || key === "code") values.push(value);
+  });
+  return parseMultiCsvParam(values);
 }
 
 function parseTaskFilterFromQuery(c: Context): TaskFilter {
   return {
+    codes: parseCodeQuery(c),
     projectId: parseCsvParam(c.req.query("projectId")),
     bucket: parseStrictEnumCsv("bucket", c.req.query("bucket"), BUCKETS),
     tags: parseTagQuery(c),
@@ -735,7 +742,9 @@ export function createApp<E extends object = Record<string, unknown>>(
   // Tasks
   app.get("/api/tasks", async (c) => {
     const filter = parseTaskFilterFromQuery(c);
-    const compact = parseBoolParam(c.req.query("compact"));
+    const includeDetail = parseBoolParam(c.req.query("includeDetail"));
+    const includeNotes = parseBoolParam(c.req.query("includeNotes")) || includeDetail;
+    const compact = includeDetail ? false : parseBoolParam(c.req.query("compact"));
     const limit = parseOptionalIntParam(
       "limit",
       c.req.query("limit"),
@@ -743,10 +752,21 @@ export function createApp<E extends object = Record<string, unknown>>(
       MAX_TASK_LIST_LIMIT,
     );
     const offset = parseOptionalIntParam("offset", c.req.query("offset"), 0);
-    const result = compact
-      ? await getService(c).listTasks(filter, { compact: true, limit, offset })
-      : await getService(c).listTasks(filter, { compact: false, limit, offset });
+    const result = await getService(c).listTasks(filter, { compact, includeNotes, limit, offset });
     return c.json(result);
+  });
+
+  app.get("/api/tasks/batch", async (c) => {
+    const codes = parseCodeQuery(c);
+    if (!codes?.length || codes.length > MAX_BATCH_TASK_CODES) {
+      throw new SlateError(`Provide between 1 and ${MAX_BATCH_TASK_CODES} task codes`, 400);
+    }
+    return c.json(await getService(c).getTasksBatch(codes));
+  });
+
+  app.post("/api/tasks/batch", async (c) => {
+    const body = BatchGetTasksSchema.parse(await readJsonBody(c));
+    return c.json(await getService(c).getTasksBatch(body.codes));
   });
 
   app.get("/api/tasks/:code", async (c) => {
@@ -778,12 +798,13 @@ export function createApp<E extends object = Record<string, unknown>>(
       );
     }
     const expectedUpdatedAt = body.expectedUpdatedAt ?? ifMatch;
-    const task = await getService(c).updateTask(c.req.param("code"), {
+    const result = await getService(c).updateTaskWithNote(c.req.param("code"), {
       ...body,
-      ...(expectedUpdatedAt !== undefined ? { expectedUpdatedAt } : {}),
+      expectedUpdatedAt,
     });
-    c.header("ETag", formatTaskEtag(task.updatedAt));
-    return c.json({ task });
+    c.header("ETag", formatTaskEtag(result.task.updatedAt));
+    if (result.note) return c.json({ task: result.task, note: result.note });
+    return c.json({ task: result.task });
   });
 
   app.delete("/api/tasks/:code", async (c) => {
