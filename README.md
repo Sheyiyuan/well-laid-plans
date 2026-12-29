@@ -138,6 +138,13 @@ pnpm dev
 
 `cli/` 基于纯 Go 标准库构建，零第三方依赖，支持多实例管理、服务端分页、乐观锁（`--expected-updated-at`）、`--dry-run`、结构自省与非 TTY 自动 JSON 输出。
 
+**Arch Linux（AUR，含 `wlp` 二进制与配套 `SKILL.md`）：**
+
+```bash
+yay -S well-laid-plans-cli-bin
+# 配套 Skill 安装在 /usr/share/well-laid-plans/skills/well-laid-plans/SKILL.md
+```
+
 **一键安装预编译二进制（自动校验 SHA-256）：**
 
 ```bash
