@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type CSSProperties,
 } from "react";
 import { StatusDock } from "@/components/StatusDock";
 import { StatusGlyph } from "@/components/TaskIcons";
@@ -746,6 +747,7 @@ export function MatrixView({
             >
               {visibleExitingPoints.map(({ point }) => {
                 const { task } = point;
+                const projectColor = projectsById[task.projectId]?.color;
                 const isDone = task.bucket === "done";
                 const colorClass = isDone
                   ? "text-fg-subtle"
@@ -773,11 +775,24 @@ export function MatrixView({
                               : "opacity-100"
                         )}
                       >
+                        {projectColor && (
+                          <span
+                            aria-hidden="true"
+                            data-done={isDone ? "true" : undefined}
+                            style={
+                              {
+                                "--wlp-project-color": projectColor,
+                              } as CSSProperties
+                            }
+                            className="wlp-point-project-glow pointer-events-none absolute -inset-1.5 rounded-full"
+                          />
+                        )}
                         <StatusGlyph
                           bucket={task.bucket}
                           size={11}
                           colorClass={colorClass}
                           className={cn(
+                            "relative",
                             (task.bucket === "ready" ||
                               task.bucket === "watch") &&
                               "bg-surface"
@@ -822,9 +837,10 @@ export function MatrixView({
             </div>
           )}
 
-          {/* Scatter Points (Shape = Status, Color = Type) */}
+          {/* Scatter Points (Shape = Status, Color = Type, Glow = Project) */}
           {points.map((point) => {
             const { task } = point;
+            const projectColor = projectsById[task.projectId]?.color;
             const isDragging =
               dragState?.moved && dragState.code === task.code;
             const x = isDragging ? dragState.xPct : point.x;
@@ -844,7 +860,9 @@ export function MatrixView({
               : (TYPE_GLYPH_COLOR[task.type] ?? "text-fg-muted");
 
             const activeShadow = isActive
-              ? "0 0 0 4px var(--wlp-point-halo)"
+              ? projectColor
+                ? `0 0 0 3px color-mix(in srgb, ${projectColor} var(--wlp-project-glow-ring-mix), transparent), 0 0 12px 1px color-mix(in srgb, ${projectColor} 45%, transparent)`
+                : "0 0 0 4px var(--wlp-point-halo)"
               : undefined;
 
             const isDimmed =
@@ -927,6 +945,19 @@ export function MatrixView({
                           : "opacity-100"
                     )}
                   >
+                    {projectColor && (
+                      <span
+                        aria-hidden="true"
+                        data-active={isActive ? "true" : undefined}
+                        data-done={isDone && !isActive ? "true" : undefined}
+                        style={
+                          {
+                            "--wlp-project-color": projectColor,
+                          } as CSSProperties
+                        }
+                        className="wlp-point-project-glow pointer-events-none absolute -inset-1.5 rounded-full"
+                      />
+                    )}
                     <StatusGlyph
                       bucket={displayBucket}
                       size={11}
@@ -935,7 +966,7 @@ export function MatrixView({
                         activeShadow ? { boxShadow: activeShadow } : undefined
                       }
                       className={cn(
-                        "transition-transform duration-200",
+                        "relative transition-transform duration-200",
                         (displayBucket === "ready" ||
                           displayBucket === "watch") &&
                           "bg-surface",

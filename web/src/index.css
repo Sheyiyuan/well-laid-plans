@@ -40,6 +40,9 @@
   --wlp-overlay: rgba(0, 0, 0, 0.22);
   --wlp-code-bg: rgba(0, 0, 0, 0.05);
   --wlp-point-halo: rgba(23, 23, 23, 0.10);
+  --wlp-project-glow-opacity: 0.42;
+  --wlp-project-glow-active-opacity: 0.68;
+  --wlp-project-glow-ring-mix: 38%;
   --wlp-selection-bg: rgba(23, 23, 23, 0.10);
   --wlp-selection-fg: #111111;
   --wlp-scrollbar: rgba(0, 0, 0, 0.12);
@@ -96,6 +99,9 @@
   --wlp-overlay: rgba(44, 24, 16, 0.26);
   --wlp-code-bg: rgba(44, 24, 16, 0.07);
   --wlp-point-halo: rgba(139, 58, 58, 0.16);
+  --wlp-project-glow-opacity: 0.36;
+  --wlp-project-glow-active-opacity: 0.60;
+  --wlp-project-glow-ring-mix: 36%;
   --wlp-selection-bg: rgba(139, 58, 58, 0.16);
   --wlp-selection-fg: #2C1810;
   --wlp-scrollbar: rgba(115, 93, 67, 0.26);
@@ -152,6 +158,9 @@
   --wlp-overlay: rgba(8, 9, 15, 0.58);
   --wlp-code-bg: rgba(192, 202, 245, 0.09);
   --wlp-point-halo: rgba(122, 162, 247, 0.24);
+  --wlp-project-glow-opacity: 0.56;
+  --wlp-project-glow-active-opacity: 0.88;
+  --wlp-project-glow-ring-mix: 52%;
   --wlp-selection-bg: rgba(122, 162, 247, 0.28);
   --wlp-selection-fg: #C0CAF5;
   --wlp-scrollbar: rgba(192, 202, 245, 0.16);
@@ -208,6 +217,9 @@
   --wlp-overlay: rgba(12, 14, 18, 0.58);
   --wlp-code-bg: rgba(215, 218, 224, 0.09);
   --wlp-point-halo: rgba(97, 175, 239, 0.24);
+  --wlp-project-glow-opacity: 0.54;
+  --wlp-project-glow-active-opacity: 0.84;
+  --wlp-project-glow-ring-mix: 50%;
   --wlp-selection-bg: rgba(97, 175, 239, 0.28);
   --wlp-selection-fg: #D7DAE0;
   --wlp-scrollbar: rgba(215, 218, 224, 0.16);
@@ -495,6 +507,29 @@
   will-change: height;
 }
 
+.wlp-point-project-glow {
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--wlp-project-color) 72%, transparent) 0%,
+    color-mix(in srgb, var(--wlp-project-color) 32%, transparent) 44%,
+    color-mix(in srgb, var(--wlp-project-color) 10%, transparent) 66%,
+    transparent 82%
+  );
+  opacity: var(--wlp-project-glow-opacity);
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.wlp-point-project-glow[data-active="true"] {
+  opacity: var(--wlp-project-glow-active-opacity);
+  transform: scale(1.28);
+}
+
+.wlp-point-project-glow[data-done="true"] {
+  opacity: calc(var(--wlp-project-glow-opacity) * 0.45);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .wlp-fade-in,
   .wlp-fade-in-fast,
@@ -503,7 +538,8 @@
     animation: none;
   }
 
-  .wlp-height-transition {
+  .wlp-height-transition,
+  .wlp-point-project-glow {
     transition: none;
   }
 }
