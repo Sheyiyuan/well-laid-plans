@@ -42,6 +42,7 @@ url="https://github.com/Sheyiyuan/well-laid-plans"
 license=('MIT')
 provides=('well-laid-plans-cli' 'wlp')
 conflicts=('well-laid-plans-cli' 'wlp')
+options=('!strip' '!debug')
 install="\${pkgname}.install"
 source=(
   "well-laid-plans-skill_\${pkgver}.tar.gz::\${url}/releases/download/v\${pkgver}/well-laid-plans-skill_\${pkgver}.tar.gz"
