@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"time"
@@ -77,6 +80,17 @@ type TaskNote struct {
 	CreatedAt string `json:"createdAt"`
 }
 
+type TaskAttachment struct {
+	ID            string `json:"id"`
+	TaskCode      string `json:"taskCode"`
+	Filename      string `json:"filename"`
+	ContentType   string `json:"contentType"`
+	SizeBytes     int64  `json:"sizeBytes"`
+	StorageDriver string `json:"storageDriver"`
+	URL           string `json:"url"`
+	CreatedAt     string `json:"createdAt"`
+}
+
 type EpicSummary struct {
 	Name  string `json:"name"`
 	Total int    `json:"total"`
@@ -113,8 +127,19 @@ type TaskListResponse struct {
 }
 
 type TaskDetailResponse struct {
-	Task  Task       `json:"task"`
-	Notes []TaskNote `json:"notes"`
+	Task        Task             `json:"task"`
+	Notes       []TaskNote       `json:"notes"`
+	Attachments []TaskAttachment `json:"attachments,omitempty"`
+}
+
+type AttachmentsResponse struct {
+	Attachments []TaskAttachment `json:"attachments"`
+}
+
+type AttachmentUploadResponse struct {
+	Attachment    TaskAttachment `json:"attachment"`
+	Note          *TaskNote      `json:"note,omitempty"`
+	TaskUpdatedAt string         `json:"taskUpdatedAt"`
 }
 
 type TaskBatchResponse struct {
@@ -209,26 +234,82 @@ func (c *Client) buildURL(path string, query url.Values) string {
 
 // Do executes an HTTP request and decodes the JSON response into out (if non-nil).
 func (c *Client) Do(method, path string, query url.Values, body any, out any) *output.CLIError {
-	fullURL := c.buildURL(path, query)
-
 	var bodyReader io.Reader
+	var contentType string
 	if body != nil {
 		raw, err := json.Marshal(body)
 		if err != nil {
 			return output.UsageError(fmt.Sprintf("failed to encode request body: %v", err), "")
 		}
 		bodyReader = bytes.NewReader(raw)
+		contentType = "application/json"
 	}
+	return c.doJSON(method, c.buildURL(path, query), bodyReader, contentType, out)
+}
 
-	req, err := http.NewRequest(strings.ToUpper(method), fullURL, bodyReader)
+// DoMultipart posts one file and optional text fields as a single request.
+func (c *Client) DoMultipart(path string, fileField, filename, contentType string, fileData []byte, fields map[string]string, out any) *output.CLIError {
+	var buf bytes.Buffer
+	writer := multipart.NewWriter(&buf)
+	header := textproto.MIMEHeader{}
+	header.Set("Content-Disposition", fmt.Sprintf("form-data; name=%q; filename=%q", fileField, filename))
+	header.Set("Content-Type", contentType)
+	part, err := writer.CreatePart(header)
 	if err != nil {
-		return output.UsageError(fmt.Sprintf("invalid request URL %q: %v", fullURL, err), "Check your configured server URL with 'wlp login status'.")
+		return output.UsageError(err.Error(), "")
+	}
+	if _, err := part.Write(fileData); err != nil {
+		return output.UsageError(err.Error(), "")
+	}
+	for key, val := range fields {
+		if err := writer.WriteField(key, val); err != nil {
+			return output.UsageError(err.Error(), "")
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return output.UsageError(err.Error(), "")
+	}
+	return c.doJSON("POST", c.buildURL(path, nil), &buf, writer.FormDataContentType(), out)
+}
+
+const MaxAttachmentBytes = 20 << 20
+
+// DoDownload returns the suggested filename as metadata. Callers must sanitize it before use.
+func (c *Client) DoDownload(path string) (data []byte, contentType string, filename string, err *output.CLIError) {
+	data, headers, err := c.request("GET", c.buildURL(path, nil), nil, "", "*/*", MaxAttachmentBytes)
+	if err != nil {
+		return nil, "", "", err
+	}
+	_, params, _ := mime.ParseMediaType(headers.Get("Content-Disposition"))
+	return data, headers.Get("Content-Type"), params["filename"], nil
+}
+
+func (c *Client) doJSON(method, fullURL string, body io.Reader, contentType string, out any) *output.CLIError {
+	data, _, cliErr := c.request(method, fullURL, body, contentType, "application/json", 10<<20)
+	if cliErr != nil || out == nil || len(bytes.TrimSpace(data)) == 0 {
+		return cliErr
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return output.APIError(
+			"decode_error",
+			fmt.Sprintf("failed to decode server response: %v", err),
+			"Verify that the configured URL points to a Well-Laid Plans server.",
+			nil,
+		)
+	}
+	return nil
+}
+
+func (c *Client) request(method, fullURL string, body io.Reader, contentType, accept string, limit int64) ([]byte, http.Header, *output.CLIError) {
+	req, err := http.NewRequest(strings.ToUpper(method), fullURL, body)
+	if err != nil {
+		return nil, nil, output.UsageError(fmt.Sprintf("invalid request URL %q: %v", fullURL, err), "Check your configured server URL with 'wlp login status'.")
 	}
 
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", c.UserAgent)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	if c.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
@@ -236,7 +317,7 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
-		return output.APIError(
+		return nil, nil, output.APIError(
 			"network_error",
 			fmt.Sprintf("request failed: %v", err),
 			"Verify the server is reachable and check your URL with 'wlp login status'.",
@@ -245,9 +326,9 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 10<<20)) // 10 MiB safety limit
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return output.APIError(
+		return nil, nil, output.APIError(
 			"network_error",
 			fmt.Sprintf("failed to read response body: %v", err),
 			"",
@@ -257,7 +338,7 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		msg := extractServerError(respBytes, http.StatusText(resp.StatusCode))
-		return output.AuthError(
+		return nil, nil, output.AuthError(
 			fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg),
 			"Check your API key via 'wlp login status', 'wlp login add', or WLP_API_KEY.",
 		)
@@ -272,6 +353,8 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 			errType = "not_found"
 		case resp.StatusCode == http.StatusBadRequest:
 			errType = "validation_error"
+		case resp.StatusCode == http.StatusRequestEntityTooLarge:
+			errType = "payload_too_large"
 		case resp.StatusCode == http.StatusConflict:
 			errType = "conflict"
 			if extra != nil && extra["code"] == "CONFLICT_STALE_TASK" {
@@ -286,22 +369,13 @@ func (c *Client) Do(method, path string, query url.Values, body any, out any) *o
 		for k, v := range extra {
 			details[k] = v
 		}
-		return output.APIError(errType, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg), hint, details)
+		return nil, nil, output.APIError(errType, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, msg), hint, details)
 	}
 
-	if out == nil || len(bytes.TrimSpace(respBytes)) == 0 {
-		return nil
+	if int64(len(respBytes)) > limit {
+		return nil, nil, output.APIError("response_too_large", fmt.Sprintf("response exceeds %d MiB", limit>>20), "", nil)
 	}
-
-	if err := json.Unmarshal(respBytes, out); err != nil {
-		return output.APIError(
-			"decode_error",
-			fmt.Sprintf("failed to decode server response: %v", err),
-			"Verify that the configured URL points to a Well-Laid Plans server.",
-			nil,
-		)
-	}
-	return nil
+	return respBytes, resp.Header, nil
 }
 
 func extractServerError(body []byte, fallback string) string {

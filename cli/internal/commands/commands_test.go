@@ -4,9 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -321,6 +325,14 @@ func TestDeleteGuardrails(t *testing.T) {
 	code, env, raw = runCLI(t, "", "api", "DELETE", "/api/tasks/T-001", "--url", "http://127.0.0.1:9999", "--key", "k")
 	if code != output.ExitUsage || env.OK || env.Error == nil || env.Error.Type != "forbidden_operation" {
 		t.Fatalf("expected exit 2 forbidden_operation for api DELETE, got code=%d raw=%s", code, raw)
+	}
+
+	for _, action := range []string{"delete", "rm", "remove"} {
+		code, env, raw = runCLI(t, "", "attachments", action, "att1")
+		if code != output.ExitUsage || env.Error == nil || env.Error.Type != "usage_error" ||
+			!strings.Contains(env.Error.Message, "permanent attachment deletion is disabled") || !strings.Contains(env.Error.Message, "web UI") {
+			t.Errorf("unexpected attachment guardrail: %d %s", code, raw)
+		}
 	}
 }
 
@@ -1373,5 +1385,342 @@ func TestTaskListCodesAndIncludeDetail(t *testing.T) {
 	renderTaskList(&out, full, false)
 	if !strings.Contains(out.String(), "BUCKET") || strings.Contains(out.String(), "First spec") {
 		t.Fatalf("expected standard table:\n%s", out.String())
+	}
+}
+
+func attachmentFile(t *testing.T) (string, []byte) {
+	t.Helper()
+	var buf bytes.Buffer
+	img := image.NewGray(image.Rect(0, 0, 128, 64))
+	if err := (&png.Encoder{CompressionLevel: png.NoCompression}).Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "screen.png")
+	if err := os.WriteFile(path, buf.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path, buf.Bytes()
+}
+
+func mockAttachmentAPI(t *testing.T, handler http.HandlerFunc) {
+	t.Helper()
+	isolateConfig(t)
+	t.Setenv("WLP_URL", "https://tasks.example.com")
+	t.Setenv("WLP_API_KEY", "test-key")
+	previous := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = previous })
+	http.DefaultTransport = testTransport(func(r *http.Request) (*http.Response, error) {
+		if r.Body != nil {
+			defer r.Body.Close()
+		}
+		if r.Header.Get("Authorization") != "Bearer test-key" {
+			t.Error("missing bearer authorization")
+		}
+		rec := httptest.NewRecorder()
+		handler(rec, r)
+		return rec.Result(), nil
+	})
+}
+
+func TestTaskAttach(t *testing.T) {
+	path, data := attachmentFile(t)
+	t.Setenv("PATH", t.TempDir()) // Exercise the built-in encoder regardless of system cwebp.
+	for _, tc := range []struct {
+		name, filename, mime, encoder, note string
+		args                                []string
+	}{
+		{"automatic", "screen.jpg", "image/jpeg", "stdlib-jpeg", "", nil},
+		{"original", "capture.png", "image/png", "none", "Verified", []string{"--original", "--filename", "../capture.png", "--note", "-"}},
+		{"rename", "画面.jpg", "image/jpeg", "stdlib-jpeg", "Preview", []string{"--filename", "画面.png", "--note", "Preview"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			mockAttachmentAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				if r.Method != "POST" || r.URL.Path != "/api/tasks/T-010/attachments" || r.Header.Get("Accept") != "application/json" {
+					t.Fatalf("unexpected upload request: %s %s, %v", r.Method, r.URL, r.Header)
+				}
+				if err := r.ParseMultipartForm(1 << 20); err != nil {
+					t.Fatal(err)
+				}
+				defer r.MultipartForm.RemoveAll()
+				file, header, err := r.FormFile("file")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer file.Close()
+				got, err := io.ReadAll(file)
+				if err != nil || len(got) == 0 || (tc.encoder == "none") != bytes.Equal(got, data) {
+					t.Fatalf("incorrect file data: %d bytes, err=%v", len(got), err)
+				}
+				if header.Filename != tc.filename || header.Header.Get("Content-Type") != tc.mime ||
+					http.DetectContentType(got) != tc.mime || r.FormValue("filename") != tc.filename {
+					t.Errorf("unexpected file part: %+v, fields %v", header, r.MultipartForm.Value)
+				}
+				if r.FormValue("note") != tc.note || (tc.note == "") != (r.MultipartForm.Value["note"] == nil) {
+					t.Errorf("unexpected note field: %+v", r.MultipartForm.Value)
+				}
+				var note *client.TaskNote
+				if tc.note != "" {
+					note = &client.TaskNote{ID: "note1", TaskCode: "T-010", Content: tc.note + "\n![stored](/api/attachments/att1)"}
+				}
+				w.WriteHeader(http.StatusCreated)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"attachment": client.TaskAttachment{ID: "att1", Filename: "stored", SizeBytes: int64(len(got)), URL: "/api/attachments/att1"},
+					"note":       note, "taskUpdatedAt": "2026-01-01T00:00:00Z",
+				})
+			})
+			args := append([]string{"task", "attach", "T-010", path}, tc.args...)
+			raw := runSuccess[json.RawMessage](t, "  Verified\n", args...)
+			var result struct {
+				Attachment  client.TaskAttachment
+				Compression compressionStats
+				Markdown    string
+				Note        *client.TaskNote
+			}
+			if err := json.Unmarshal(raw, &result); err != nil {
+				t.Fatal(err)
+			}
+			stats := result.Compression
+			if calls != 1 || result.Attachment.ID != "att1" || result.Markdown != "![stored](/api/attachments/att1)" ||
+				stats.OriginalBytes != len(data) || int64(stats.FinalBytes) != result.Attachment.SizeBytes ||
+				stats.Compressed != (tc.encoder != "none") || stats.Encoder != tc.encoder {
+				t.Fatalf("unexpected upload result after %d requests: %s", calls, raw)
+			}
+			if tc.note == "" && bytes.Contains(raw, []byte(`"note"`)) ||
+				tc.note != "" && (result.Note == nil || !strings.HasPrefix(result.Note.Content, tc.note)) {
+				t.Fatalf("unexpected returned note: %s", raw)
+			}
+		})
+	}
+}
+
+func TestAttachmentDryRuns(t *testing.T) {
+	expectTaskRequests(t) // Any network traffic fails the test.
+	t.Setenv("WLP_API_KEY", "test-key")
+	t.Setenv("PATH", t.TempDir())
+	path, data := attachmentFile(t)
+	code, env, raw := runCLI(t, " From stdin\n", "task", "attach", "T-001", path, "--note", "-", "--dry-run", "--filename", "new.png")
+	var preview struct {
+		client.DryRunRequest
+		Compression                 compressionStats
+		Filename, ContentType, Note string
+	}
+	if code != 0 || !env.OK || json.Unmarshal(env.Data, &preview) != nil || !preview.DryRun ||
+		preview.Method != "POST" || preview.URL != "https://tasks.example.com/api/tasks/T-001/attachments" ||
+		preview.Headers["Authorization"] != "Bearer [REDACTED]" || preview.Headers["Content-Type"] != "multipart/form-data" ||
+		preview.Filename != "new.jpg" || preview.ContentType != "image/jpeg" || preview.Note != "From stdin" ||
+		preview.Compression.OriginalBytes != len(data) || !preview.Compression.Compressed || preview.Compression.FinalBytes >= len(data) ||
+		preview.Body != nil || strings.Contains(raw, "test-key") || strings.Contains(raw, path) || len(raw) > 1024 {
+		t.Fatalf("invalid upload preview: %s", raw)
+	}
+	dest := filepath.Join(t.TempDir(), "new.jpg")
+	for _, tc := range []struct {
+		args []string
+		path string
+	}{
+		{[]string{"attachments", "list", "T-001"}, "/api/tasks/T-001/attachments"},
+		{[]string{"attachment", "download", "att1", "--out", dest}, "/api/attachments/att1"},
+	} {
+		dr := runSuccess[client.DryRunRequest](t, "", append(tc.args, "--dry-run")...)
+		if !dr.DryRun || dr.URL != "https://tasks.example.com"+tc.path || dr.Method != "GET" || dr.Headers["Authorization"] != "Bearer [REDACTED]" {
+			t.Fatalf("invalid preview: %+v", dr)
+		}
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("dry-run wrote to %s", dest)
+	}
+}
+
+func TestAttachmentUsageErrors(t *testing.T) {
+	expectTaskRequests(t)
+	path, _ := attachmentFile(t)
+	dir := t.TempDir()
+	empty, large, invalid := filepath.Join(dir, "empty"), filepath.Join(dir, "large"), filepath.Join(dir, "invalid.png")
+	for _, name := range []string{empty, large, invalid} {
+		if err := os.WriteFile(name, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Truncate(large, client.MaxAttachmentBytes+1); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(invalid, []byte("<svg/>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"task", "attach", "T-001"}, {"task", "attach", "", path},
+		{"task", "attach", "T-001", dir}, {"task", "attach", "T-001", empty},
+		{"task", "attach", "T-001", large, "--original"}, {"task", "attach", "T-001", invalid, "--original"},
+		{"task", "attach", "T-001", path, "--note", " \t "}, {"task", "attach", "T-001", path, "--note", "-"},
+		{"task", "attach", "T-001", path, "--filename", ".."}, {"task", "attach", "T-001", path, "--filename", "a\r\nx.png"},
+		{"attachment", "list"}, {"attachment", "download"}, {"attachment", "download", "a", "--out", ""},
+		{"attachment", "download", "a", "-o", "first", "--out", "second"},
+	} {
+		code, env, raw := runCLI(t, "\n", args...)
+		if code != output.ExitUsage || env.Error == nil || env.Error.Type != "usage_error" {
+			t.Errorf("%v: expected usage error, got %d %s", args, code, raw)
+		}
+	}
+}
+
+func TestAttachmentListAndTaskDetail(t *testing.T) {
+	const attachments = `"attachments":[{"id":"att1","taskCode":"T-001","filename":"result.webp","contentType":"image/webp","sizeBytes":245760,"storageDriver":"local","url":"/api/attachments/att1","createdAt":"2026-01-02T00:00:00Z"}]`
+	expectTaskRequests(t,
+		taskExchange{route: "GET /api/tasks/T-001/attachments", response: `{` + attachments + `}`},
+		taskExchange{route: "GET /api/tasks/T-001", response: `{"task":{"code":"T-001"},"notes":[],` + attachments + `}`},
+	)
+	list := runSuccess[client.AttachmentsResponse](t, "", "attachments", "list", "T-001")
+	detail := runSuccess[client.TaskDetailResponse](t, "", "task", "get", "T-001")
+	if len(list.Attachments) != 1 || list.Attachments[0].TaskCode != "T-001" || !reflect.DeepEqual(list.Attachments, detail.Attachments) {
+		t.Fatalf("attachment mismatch: %+v %+v", list, detail)
+	}
+	var out bytes.Buffer
+	renderAttachmentList(&out, list.Attachments)
+	for _, text := range []string{"ID", "FILENAME", "TYPE", "SIZE", "DRIVER", "URL", "CREATED", "att1", "result.webp", "image/webp", "240 KiB", "local", "/api/attachments/att1", "2026-01-02"} {
+		if !strings.Contains(out.String(), text) {
+			t.Errorf("missing %q from list:\n%s", text, out.String())
+		}
+	}
+	out.Reset()
+	renderTaskDetail(&out, detail)
+	for _, text := range []string{"Attachments (1):", "att1", "result.webp", "240 KiB", "/api/attachments/att1"} {
+		if !strings.Contains(out.String(), text) {
+			t.Errorf("missing %q from task detail:\n%s", text, out.String())
+		}
+	}
+	out.Reset()
+	renderAttachmentUpload(&out, client.AttachmentUploadResponse{
+		Attachment: list.Attachments[0], Note: &client.TaskNote{TaskCode: "T-001", Content: "Reproduced"},
+	}, compressionStats{OriginalBytes: 3355443, FinalBytes: 245760, Compressed: true, Encoder: "cwebp"}, "![result.webp](/api/attachments/att1)")
+	for _, text := range []string{"att1", "result.webp", "3.2 MiB -> 240 KiB via cwebp", "URL: /api/attachments/att1", "![result.webp](/api/attachments/att1)", "Note added to T-001", "Reproduced"} {
+		if !strings.Contains(out.String(), text) {
+			t.Errorf("missing %q from upload summary:\n%s", text, out.String())
+		}
+	}
+}
+
+func TestAttachmentDownload(t *testing.T) {
+	dir := t.TempDir()
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.Chdir(wd); err != nil {
+			t.Error(err)
+		}
+	})
+	_, data := attachmentFile(t)
+	disposition := `inline; filename="fallback.png"; filename*=UTF-8''..%2F..%5C%E7%94%BB%E9%9D%A2.png`
+	mockAttachmentAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.Path != "/api/attachments/att1" || r.Header.Get("Accept") != "*/*" {
+			t.Fatalf("unexpected download: %s %s %v", r.Method, r.URL, r.Header)
+		}
+		w.Header().Set("Content-Type", "image/png")
+		if disposition != "" {
+			w.Header().Set("Content-Disposition", disposition)
+		}
+		_, _ = w.Write(data)
+	})
+	download := func(want string, flags ...string) {
+		t.Helper()
+		args := append([]string{"attachment", "download", "att1"}, flags...)
+		got := runSuccess[struct {
+			ID, Path, ContentType string
+			Bytes                 int
+		}](t, "", args...)
+		if got.ID != "att1" || got.Path != want || got.Bytes != len(data) || got.ContentType != "image/png" {
+			t.Fatalf("unexpected download metadata: %+v", got)
+		}
+		if saved, err := os.ReadFile(want); err != nil || !bytes.Equal(data, saved) {
+			t.Fatalf("incorrect download at %s: %v", want, err)
+		}
+	}
+	download("画面.png")
+	custom := filepath.Join(t.TempDir(), "user path.png")
+	download(custom, "-o", custom)
+	download("another.png", "--out", "another.png")
+	for _, name := range []string{"画面.png", ".", "..", "folder/.."} {
+		disposition = fmt.Sprintf("attachment; filename=%q", name)
+		code, _, raw := runCLI(t, "", "attachment", "download", "att1")
+		if code != output.ExitUsage {
+			t.Errorf("accepted unsafe or existing filename %q: %s", name, raw)
+		}
+	}
+	disposition = ""
+	download("att1.png")
+}
+
+func TestAttachmentAPIErrors(t *testing.T) {
+	path, _ := attachmentFile(t)
+	dest := filepath.Join(t.TempDir(), "never-created.png")
+	for _, tc := range []struct {
+		status, code int
+		kind         string
+	}{
+		{401, output.ExitAuth, "auth_error"}, {403, output.ExitAuth, "auth_error"},
+		{400, output.ExitAPI, "validation_error"}, {404, output.ExitAPI, "not_found"},
+		{409, output.ExitAPI, "conflict"}, {413, output.ExitAPI, "payload_too_large"}, {503, output.ExitAPI, "server_error"},
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			mockAttachmentAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				io.WriteString(w, `{"error":"attachment rejected","code":"REJECTED"}`)
+			})
+			for _, args := range [][]string{
+				{"task", "attach", "T-001", path, "--original"},
+				{"attachment", "download", "att1", "-o", dest},
+			} {
+				code, env, raw := runCLI(t, "", args...)
+				if code != tc.code || env.Error == nil || env.Error.Type != tc.kind || !strings.Contains(env.Error.Message, "attachment rejected") ||
+					tc.code == output.ExitAPI && env.Error.Details["code"] != "REJECTED" {
+					t.Errorf("%v: unexpected error %d %s", args, code, raw)
+				}
+			}
+		})
+	}
+	mockAttachmentAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(make([]byte, client.MaxAttachmentBytes+1))
+	})
+	code, env, raw := runCLI(t, "", "attachment", "download", "att1", "--out", dest)
+	if code != output.ExitAPI || env.Error == nil || env.Error.Type != "response_too_large" {
+		t.Fatalf("oversized download: %d %s", code, raw)
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("failed download created a file: %v", err)
+	}
+}
+
+func TestAttachmentSchemas(t *testing.T) {
+	isolateConfig(t)
+	for _, tc := range []struct {
+		command, risk, endpoint, params string
+	}{
+		{"task.attach", "write", "POST /api/tasks/:code/attachments", "code file --note --filename --original"},
+		{"attachment.list", "read", "GET /api/tasks/:code/attachments", "code"},
+		{"attachment.download", "read", "GET /api/attachments/:id", "id --out"},
+	} {
+		spec := runSuccess[struct{ Schema schema.CommandSchema }](t, "", "schema", tc.command).Schema
+		if spec.Command != tc.command || spec.Risk != tc.risk || spec.Endpoint != tc.endpoint || !spec.SupportsDryRun || len(spec.Examples) == 0 {
+			t.Fatalf("invalid schema: %+v", spec)
+		}
+		var params []string
+		for _, p := range spec.Params {
+			if p.Positional && p.Required {
+				params = append(params, p.Name)
+			} else {
+				params = append(params, p.Flag)
+			}
+		}
+		if strings.Join(params, " ") != tc.params {
+			t.Errorf("unexpected params for %s: %v", tc.command, params)
+		}
+	}
+	if _, ok := schema.Lookup("attachment.delete"); ok {
+		t.Error("attachment deletion must not be advertised")
 	}
 }

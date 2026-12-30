@@ -13,6 +13,7 @@ RUN pnpm build
 
 FROM node:22-alpine AS runner
 WORKDIR /app
+RUN apk add --no-cache libwebp-tools
 ENV NODE_ENV=production
 ENV PORT=18609
 ENV DATABASE_URL=file:/data/well-laid-plans.db

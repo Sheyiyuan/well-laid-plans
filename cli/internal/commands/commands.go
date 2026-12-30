@@ -7,13 +7,16 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"well-laid-plans/cli/internal/client"
 	"well-laid-plans/cli/internal/config"
+	"well-laid-plans/cli/internal/imgcomp"
 	"well-laid-plans/cli/internal/output"
 	"well-laid-plans/cli/internal/schema"
 )
@@ -87,6 +90,8 @@ func (a *App) Run(args []string) int {
 		cliErr = a.runProject(w, opts, rest[1:])
 	case "task":
 		cliErr = a.runTask(w, opts, rest[1:])
+	case "attachment", "attachments":
+		cliErr = a.runAttachment(w, opts, rest[1:])
 	case "api":
 		cliErr = a.runAPI(w, opts, rest[1:])
 	case "schema":
@@ -147,15 +152,21 @@ COMMANDS
   Tasks:
     wlp task list [filters...] [--codes <csv>] [--full] [--include-detail] [read] Query tasks (compact by default)
       Filters include --unblocked, --archived <mode>, --limit N and --offset N.
-    wlp task get <code1> [code2 ...]                                     [read]  Full detail + notes (spaces or commas)
+    wlp task get <code1> [code2 ...]                                     [read]  Details, notes and attachments (spaces or commas)
     wlp task add --title <t> [fields...] [--detail <md|->]               [write] Create task
     wlp task edit <code> [fields...] [--detail <md|->] [--note <text|->] [write] Partial update
     wlp task move <code> --bucket <b> [--next <text>] [--note <text|->]  [write] Move bucket
       Both edit and move accept --add-tag, --rm-tag, --add-depends, --rm-depends,
       --add-ref, --rm-ref and --expected-updated-at <iso>.
     wlp task note <code> <content|->                                     [write] Append progress note
+    wlp task attach <code> <file> [--note <text|->] [--filename <name>] [--original]
+                                                                         [write] Upload a task image
     wlp task archive <code>                                              [write] Archive (cancel if open)
     wlp task restore <code>                                              [write] Restore archived task
+
+  Attachments (alias: attachments):
+    wlp attachment list <code>                                   [read]  List task images
+    wlp attachment download <id> [-o <path> | --out <path>]      [read]  Save an image locally
 
   Utilities:
     wlp api <METHOD> <PATH> [--params k=v] [--data <json|->]     [write] Raw API escape hatch
@@ -186,10 +197,10 @@ func printHelpForTokens(out io.Writer, tokens []string) {
 			printCommandHelp(out, tokens[0])
 			return
 		}
-		// Resource group help (login, config, project, task)
+		// Resource group help
 		group := tokens[0]
-		if group == "logins" {
-			group = "login"
+		if group == "logins" || group == "attachments" {
+			group = strings.TrimSuffix(group, "s")
 		}
 		prefix := group + "."
 		var matched []schema.CommandSummary
@@ -1184,7 +1195,7 @@ func (a *App) runTask(w *output.Writer, opts GlobalOptions, args []string) *outp
 	if len(args) == 0 {
 		return output.UsageError(
 			"missing task subcommand",
-			"Use one of: list | get | add | edit | move | note | archive | restore",
+			"Use one of: list | get | add | edit | move | note | attach | archive | restore",
 		)
 	}
 	switch args[0] {
@@ -1200,6 +1211,8 @@ func (a *App) runTask(w *output.Writer, opts GlobalOptions, args []string) *outp
 		return a.runTaskMove(w, opts, args[1:])
 	case "note":
 		return a.runTaskNote(w, opts, args[1:])
+	case "attach":
+		return a.runTaskAttach(w, opts, args[1:])
 	case "archive":
 		return a.runTaskArchive(w, opts, args[1:], true)
 	case "restore":
@@ -1212,7 +1225,7 @@ func (a *App) runTask(w *output.Writer, opts GlobalOptions, args []string) *outp
 	default:
 		return output.UsageError(
 			fmt.Sprintf("unknown task subcommand: %s", args[0]),
-			"Use one of: list | get | add | edit | move | note | archive | restore",
+			"Use one of: list | get | add | edit | move | note | attach | archive | restore",
 		)
 	}
 }
@@ -1610,16 +1623,11 @@ func (a *App) runTaskPatch(w *output.Writer, opts GlobalOptions, code, action st
 	if err := applyIncrementalFlags(pf, payload); err != nil {
 		return err
 	}
-	var noteText string
-	if pf.Seen("note") {
-		text, err := a.readTextOrStdin(pf.String("note"))
-		if err != nil {
-			return err
-		}
-		noteText = strings.TrimSpace(text)
-		if noteText == "" {
-			return output.UsageError("--note cannot be empty", "Provide non-empty note text or pipe via stdin with '-'.")
-		}
+	noteText, err := a.readOptionalNote(pf)
+	if err != nil {
+		return err
+	}
+	if noteText != "" {
 		payload["note"] = noteText
 	}
 	if len(payload) == 0 {
@@ -1876,6 +1884,233 @@ func (a *App) runTaskArchive(w *output.Writer, opts GlobalOptions, args []string
 	return nil
 }
 
+// --- attachments ---
+
+type compressionStats struct {
+	OriginalBytes int    `json:"originalBytes"`
+	FinalBytes    int    `json:"finalBytes"`
+	Compressed    bool   `json:"compressed"`
+	Encoder       string `json:"encoder"`
+}
+
+func attachmentBasename(name string) (string, *output.CLIError) {
+	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
+	name = strings.TrimSpace(name)
+	if name == "." || name == ".." || !filepath.IsLocal(name) || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return "", output.UsageError("invalid attachment filename", "Choose a file name without directory components or control characters.")
+	}
+	return name, nil
+}
+
+func readAttachmentFile(path string) ([]byte, *output.CLIError) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, output.UsageError(err.Error(), "")
+	}
+	if !info.Mode().IsRegular() {
+		return nil, output.UsageError("attachment must be a regular file", "Pass the path to a PNG, JPEG, WebP or GIF image.")
+	}
+	if info.Size() > client.MaxAttachmentBytes {
+		return nil, output.UsageError("attachment exceeds the 20 MiB input limit", "")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, output.UsageError(err.Error(), "")
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, client.MaxAttachmentBytes+1))
+	if err != nil {
+		return nil, output.UsageError(err.Error(), "")
+	}
+	if len(data) == 0 {
+		return nil, output.UsageError("attachment file is empty", "")
+	}
+	if len(data) > client.MaxAttachmentBytes {
+		return nil, output.UsageError("attachment exceeds the 20 MiB input limit", "")
+	}
+	return data, nil
+}
+
+func (a *App) runTaskAttach(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
+	pf, err := parseCommandArgs(args, []flagDef{
+		{Name: "note"}, {Name: "filename"}, {Name: "original", IsBool: true},
+	})
+	if err != nil {
+		return err
+	}
+	if len(pf.positionals) != 2 || strings.TrimSpace(pf.positionals[0]) == "" {
+		return output.UsageError("task code and image file are required", "Usage: wlp task attach <code> <file> [--note <text|->] [--filename <name>] [--original]")
+	}
+	code, file := strings.TrimSpace(pf.positionals[0]), pf.positionals[1]
+	name := file
+	if pf.Seen("filename") {
+		name = pf.String("filename")
+	}
+	name, err = attachmentBasename(name)
+	if err != nil {
+		return err
+	}
+	data, err := readAttachmentFile(file)
+	if err != nil {
+		return err
+	}
+	image, prepErr := imgcomp.PrepareImage(data, name, imgcomp.Options{SkipCompress: pf.Bool("original")})
+	if prepErr != nil {
+		return output.UsageError(prepErr.Error(), "")
+	}
+	note, err := a.readOptionalNote(pf)
+	if err != nil {
+		return err
+	}
+	c, _, err := resolveClient(opts)
+	if err != nil {
+		return err
+	}
+	path := "/api/tasks/" + url.PathEscape(code) + "/attachments"
+	stats := compressionStats{
+		OriginalBytes: image.OriginalBytes, FinalBytes: image.FinalBytes,
+		Compressed: image.Compressed, Encoder: image.Encoder,
+	}
+	if opts.DryRun {
+		dr := struct {
+			client.DryRunRequest
+			Filename    string           `json:"filename"`
+			ContentType string           `json:"contentType"`
+			Compression compressionStats `json:"compression"`
+			Note        string           `json:"note,omitempty"`
+		}{c.BuildDryRun("POST", path, nil, nil), image.Filename, image.ContentType, stats, note}
+		dr.Headers["Content-Type"] = "multipart/form-data"
+		w.WriteSuccess(dr, func(out io.Writer) { w.WritePrettyJSON(dr) })
+		return nil
+	}
+
+	fields := map[string]string{"filename": image.Filename}
+	if note != "" {
+		fields["note"] = note
+	}
+	var resp client.AttachmentUploadResponse
+	if err := c.DoMultipart(path, "file", image.Filename, image.ContentType, image.Data, fields, &resp); err != nil {
+		return err
+	}
+	markdown := fmt.Sprintf("![%s](%s)", resp.Attachment.Filename, resp.Attachment.URL)
+	result := map[string]any{"attachment": resp.Attachment, "compression": stats, "markdown": markdown}
+	if resp.Note != nil {
+		result["note"] = resp.Note
+	}
+	w.WriteSuccess(result, func(out io.Writer) { renderAttachmentUpload(out, resp, stats, markdown) })
+	return nil
+}
+
+func (a *App) runAttachment(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
+	const usage = "Use 'wlp attachment list <code>' or 'wlp attachment download <id> [-o <path>]'."
+	if len(args) == 0 {
+		return output.UsageError("missing attachment subcommand", usage)
+	}
+	switch args[0] {
+	case "list":
+		return a.runAttachmentList(w, opts, args[1:])
+	case "download":
+		return a.runAttachmentDownload(w, opts, args[1:])
+	case "delete", "rm", "remove":
+		return output.UsageError("permanent attachment deletion is disabled in wlp CLI; delete attachments in the web UI", "")
+	default:
+		return output.UsageError("unknown attachment subcommand: "+args[0], usage)
+	}
+}
+
+func (a *App) runAttachmentList(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
+	pf, err := parseCommandArgs(args, nil)
+	if err != nil {
+		return err
+	}
+	if len(pf.positionals) != 1 || strings.TrimSpace(pf.positionals[0]) == "" {
+		return output.UsageError("task code is required", "Usage: wlp attachment list <code>")
+	}
+	c, _, err := resolveClient(opts)
+	if err != nil {
+		return err
+	}
+	path := "/api/tasks/" + url.PathEscape(strings.TrimSpace(pf.positionals[0])) + "/attachments"
+	if opts.DryRun {
+		dr := c.BuildDryRun("GET", path, nil, nil)
+		w.WriteSuccess(dr, func(out io.Writer) { w.WritePrettyJSON(dr) })
+		return nil
+	}
+	var resp client.AttachmentsResponse
+	if err := c.Do("GET", path, nil, nil, &resp); err != nil {
+		return err
+	}
+	w.WriteSuccess(resp, func(out io.Writer) { renderAttachmentList(out, resp.Attachments) })
+	return nil
+}
+
+func (a *App) runAttachmentDownload(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
+	// The shared command parser accepts long flags only.
+	args = slices.Clone(args)
+	for i := 0; i < len(args) && args[i] != "--"; i++ {
+		if args[i] == "-o" || strings.HasPrefix(args[i], "-o=") {
+			args[i] = "--out" + strings.TrimPrefix(args[i], "-o")
+		}
+		if args[i] == "--out" {
+			i++ // Leave the value untouched.
+		}
+	}
+	pf, err := parseCommandArgs(args, []flagDef{{Name: "out"}})
+	if err != nil {
+		return err
+	}
+	if len(pf.positionals) != 1 || strings.TrimSpace(pf.positionals[0]) == "" {
+		return output.UsageError("attachment ID is required", "Usage: wlp attachment download <id> [-o <path> | --out <path>]")
+	}
+	id, dest := strings.TrimSpace(pf.positionals[0]), pf.String("out")
+	if pf.Seen("out") && (strings.TrimSpace(dest) == "" || len(pf.Strings("out")) != 1) {
+		return output.UsageError("specify a single output path with -o or --out", "")
+	}
+	c, _, err := resolveClient(opts)
+	if err != nil {
+		return err
+	}
+	path := "/api/attachments/" + url.PathEscape(id)
+	if opts.DryRun {
+		dr := c.BuildDryRun("GET", path, nil, nil)
+		dr.Headers["Accept"] = "*/*"
+		w.WriteSuccess(dr, func(out io.Writer) { w.WritePrettyJSON(dr) })
+		return nil
+	}
+	data, contentType, filename, err := c.DoDownload(path)
+	if err != nil {
+		return err
+	}
+	flags := os.O_WRONLY | os.O_CREATE
+	if dest == "" {
+		if filename == "" {
+			_, ext, _ := imgcomp.DetectImageFormat(data)
+			filename = id + ext
+		}
+		dest, err = attachmentBasename(filename)
+		if err != nil {
+			return err
+		}
+		// A server-suggested filename must never overwrite a file or follow a symlink.
+		flags |= os.O_EXCL
+	} else {
+		flags |= os.O_TRUNC
+	}
+	f, fileErr := os.OpenFile(dest, flags, 0600)
+	if fileErr != nil {
+		return output.UsageError(fileErr.Error(), "Choose another output path with --out.")
+	}
+	_, writeErr := f.Write(data)
+	if err := errors.Join(writeErr, f.Close()); err != nil {
+		return output.UsageError(err.Error(), "")
+	}
+	result := map[string]any{"id": id, "path": dest, "bytes": len(data), "contentType": contentType}
+	w.WriteSuccess(result, func(out io.Writer) {
+		fmt.Fprintf(out, "Downloaded %s to %s (%s, %s)\n", id, dest, humanSize(int64(len(data))), contentType)
+	})
+	return nil
+}
+
 // --- api escape hatch ---
 
 func (a *App) runAPI(w *output.Writer, opts GlobalOptions, args []string) *output.CLIError {
@@ -2030,6 +2265,21 @@ func (a *App) runVersion(w *output.Writer, opts GlobalOptions) *output.CLIError 
 }
 
 // --- Helpers ---
+
+func (a *App) readOptionalNote(pf *parsedFlags) (string, *output.CLIError) {
+	if !pf.Seen("note") {
+		return "", nil
+	}
+	text, err := a.readTextOrStdin(pf.String("note"))
+	if err != nil {
+		return "", err
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return "", output.UsageError("--note cannot be empty", "Provide non-empty note text or pipe via stdin with '-'.")
+	}
+	return text, nil
+}
 
 func (a *App) readTextOrStdin(val string) (string, *output.CLIError) {
 	if val != "-" {

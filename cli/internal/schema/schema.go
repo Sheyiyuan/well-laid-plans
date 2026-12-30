@@ -265,7 +265,7 @@ var registry = []CommandSchema{
 		Command:        "task.get",
 		CLI:            "wlp task get <code1> [code2 ...]",
 		Risk:           "read",
-		Summary:        "Fetch details and notes for one task or an ordered batch",
+		Summary:        "Fetch task details, notes and available attachments for one task or an ordered batch",
 		Endpoint:       "GET /api/tasks/:code, GET /api/tasks/batch?codes=... (2-30 codes), POST /api/tasks/batch (over 30 codes)",
 		SupportsDryRun: true,
 		Params: []ParamSpec{
@@ -373,6 +373,25 @@ var registry = []CommandSchema{
 		},
 	},
 	{
+		Command:        "task.attach",
+		CLI:            "wlp task attach <code> <file>",
+		Risk:           "write",
+		Summary:        "Upload a task image with automatic compression and an optional note",
+		Endpoint:       "POST /api/tasks/:code/attachments",
+		SupportsDryRun: true,
+		Params: []ParamSpec{
+			{Name: "code", Positional: true, Type: "string", Required: true, Description: "Task code (e.g. T-001)"},
+			{Name: "file", Positional: true, Type: "string", Required: true, Description: "Local PNG, JPEG, WebP or GIF file up to 20 MiB"},
+			{Name: "note", Flag: "--note", Type: "string", Description: "Append a note with the image in the same request (pass '-' for stdin)"},
+			{Name: "filename", Flag: "--filename", Type: "string", Description: "Override the upload name before format conversion"},
+			{Name: "original", Flag: "--original", Type: "boolean", Default: false, Description: "Preserve the original image bytes and dimensions"},
+		},
+		Examples: []string{
+			"wlp task attach T-001 screenshot.png --note \"Reproduced on mobile\"",
+			"wlp task attach T-001 capture.jpg --filename before.jpg --original --dry-run",
+		},
+	},
+	{
 		Command:        "task.archive",
 		CLI:            "wlp task archive <code>",
 		Risk:           "write",
@@ -400,6 +419,31 @@ var registry = []CommandSchema{
 		Examples: []string{
 			"wlp task restore T-001",
 		},
+	},
+	{
+		Command:        "attachment.list",
+		CLI:            "wlp attachment list <code>",
+		Risk:           "read",
+		Summary:        "List image attachments on a task",
+		Endpoint:       "GET /api/tasks/:code/attachments",
+		SupportsDryRun: true,
+		Params: []ParamSpec{
+			{Name: "code", Positional: true, Type: "string", Required: true, Description: "Task code (e.g. T-001)"},
+		},
+		Examples: []string{"wlp attachment list T-001"},
+	},
+	{
+		Command:        "attachment.download",
+		CLI:            "wlp attachment download <id> [-o <path> | --out <path>]",
+		Risk:           "read",
+		Summary:        "Download an attachment to a local file",
+		Endpoint:       "GET /api/attachments/:id",
+		SupportsDryRun: true,
+		Params: []ParamSpec{
+			{Name: "id", Positional: true, Type: "string", Required: true, Description: "Attachment ID from 'wlp attachment list <code>'"},
+			{Name: "out", Flag: "--out", Type: "string", Description: "Output path (alias -o). Defaults to a new file in the current directory."},
+		},
+		Examples: []string{"wlp attachment download att_123", "wlp attachment download att_123 -o screenshot.webp"},
 	},
 	{
 		Command:        "api",
@@ -494,6 +538,9 @@ func normalizeKey(s string) string {
 	}
 	if strings.HasPrefix(s, "logins.") {
 		s = "login." + strings.TrimPrefix(s, "logins.")
+	}
+	if strings.HasPrefix(s, "attachments.") {
+		s = "attachment." + strings.TrimPrefix(s, "attachments.")
 	}
 	switch s {
 	case "login.ls":

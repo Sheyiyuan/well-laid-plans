@@ -1,6 +1,6 @@
 ---
 name: well-laid-plans
-description: Operate Well-Laid Plans (计划妥当) personal requirement and roadmap board via the agent-native `wlp` CLI: inspect board digest, triage and query tasks, update status/dependencies, append progress notes, and archive completed or cancelled items. Use whenever the user asks to check, triage, schedule, add, update, move, note, or review tasks/epics/projects in Well-Laid Plans.
+description: Use the agent-native `wlp` CLI when a user asks to manage tasks, epics or projects in Well-Laid Plans (计划妥当). Inspect the board digest, triage and schedule tasks, update status and dependencies, append progress notes, upload or download image attachments, and archive completed or cancelled items.
 ---
 
 # Well-Laid Plans (`wlp` CLI)
@@ -57,7 +57,7 @@ wlp task get T-001,T-002
 wlp task list --codes T-024,T-028 --include-detail
 ```
 
-- `get` ignores duplicate codes regardless of case and keeps the first occurrence. One distinct code returns `data.task` and `data.notes`. Multiple codes return ordered `data.items` entries with `task` and `notes`. Check `data.notFound` even on success. Missing codes in a batch do not cause an error.
+- `get` ignores duplicate codes regardless of case and keeps the first occurrence. One distinct code returns `data.task`, `data.notes` and, when present, `data.attachments`. Multiple codes return ordered `data.items` entries with `task` and `notes`. Check `data.notFound` even on success. Missing codes in a batch do not cause an error.
 - Batch reads use GET for 2–30 codes and POST for larger batches. Both are read-only.
 - `list --codes` (alias `--code`) accepts repeated flags and comma-separated codes. `--full` requests Markdown details. `--include-detail` requests both Markdown and notes on each task in `data.tasks` and prints them in a terminal.
 
@@ -119,6 +119,30 @@ When a task becomes blocked, use `wlp task move T-001 --bucket watch --add-depen
 - Use `--note` with `edit` or `move` to append a note in the same PATCH. A note alone is a valid edit. The result includes `data.task` with its latest `updatedAt` and `data.note`. Pass `--note -` for stdin. Only one of `--detail` and `--note` can read stdin at a time.
 - `--dry-run` previews one PATCH. Updated servers apply the task changes and note atomically. If an older server succeeds without returning the note, the CLI posts it separately. If that second request fails, the task may already have changed.
 - Reserve `detailMd` (`--detail`) for structured specifications, acceptance criteria, or background context. Avoid rewriting long `detailMd` just to record a status update.
+
+### Image Attachments
+
+With shell access, prefer `wlp task attach` over sending base64 images through MCP. The CLI reads the local file, compresses it when useful and uploads binary data in one multipart request. This keeps image data out of the conversation and avoids the extra size and token cost of base64.
+
+```text
+wlp task attach <code> <file> [--note "<text>" | --note -] [--filename <name>] [--original]
+wlp attachment list <code>
+wlp attachment download <id> [-o <path> | --out <path>]
+```
+
+```bash
+wlp task attach T-015 screenshot.png --note "Login still times out" --dry-run
+wlp task attach T-015 screenshot.png --note "Login still times out"
+wlp attachment list T-015
+wlp attachment download att_123 -o login.webp
+```
+
+- Use a local PNG, JPEG, WebP or GIF up to 20 MiB before compression. `--dry-run` previews the final filename, compression stats and optional note without sending the file. `--filename` changes the upload name. Conversion updates its extension.
+- `--note` appends the text and embedded image atomically with the upload. Use `--note -` to read stdin. The result includes `data.attachment`, `data.compression`, reusable `data.markdown` and any appended `data.note`. Check the list before retrying an uncertain upload to avoid duplicates.
+- The CLI tries `cwebp` at quality 85, scaling the longest edge down to 2560 pixels if needed. It preserves animated GIFs, animated WebP and WebP files up to 150 KiB. Only smaller results replace the original. Use `--original` to preserve exact bytes.
+- If `cwebp` is missing or fails, the built-in encoder converts opaque images to JPEG and transparent images to PNG. This fallback preserves WebP and skips decoding images above 67,108,864 pixels to limit memory use.
+- The installers check for `cwebp` and download a verified copy when missing. Set `WLP_SKIP_CWEBP=1` or pass `-SkipCwebp` in PowerShell to skip that step.
+- Use the attachment ID from `list` to download. With no output path the CLI creates a new file in the current directory using the suggested basename. An explicit `--out` path can overwrite a file. `--dry-run` skips both the request and the file write. Only a human can permanently delete attachments in the web UI.
 
 ## 4. Common Workflows
 

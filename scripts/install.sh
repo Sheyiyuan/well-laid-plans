@@ -59,10 +59,16 @@ detect_install_dir() {
 download_file() {
   url="$1"
   dest="$2"
+  timeout_sec="${3:-}"
+  set --
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$dest"
+    if [ -n "$timeout_sec" ]; then
+      set -- --connect-timeout "$timeout_sec" --speed-limit 1 --speed-time "$timeout_sec"
+    fi
+    curl -fsSL "$url" -o "$dest" "$@"
   elif command -v wget >/dev/null 2>&1; then
-    wget -qO "$dest" "$url"
+    if [ -n "$timeout_sec" ]; then set -- -T "$timeout_sec" -t 1; fi
+    wget -qO "$dest" "$@" "$url"
   else
     fail "Neither curl nor wget is installed."
   fi
@@ -100,6 +106,50 @@ compute_sha256() {
     fail "Neither sha256sum nor shasum is installed; cannot verify archive checksum."
   fi
 }
+
+install_cwebp() (
+  if [ -x "${install_dir}/cwebp" ] || command -v cwebp >/dev/null 2>&1; then
+    return 0
+  fi
+
+  case "${os}/${arch}" in
+    darwin/arm64)
+      archive="libwebp-1.6.0-mac-arm64.tar.gz"
+      expected_hash="bc6bf84cc70f3f8574fba797d1e4a7dea4feebe9fa4be919f202413ea2b3b8f2"
+      ;;
+    darwin/amd64)
+      archive="libwebp-1.6.0-mac-x86-64.tar.gz"
+      expected_hash="f112dd83b420ab2a4b27d46610d9827ddf4200216023281de378647ecca31c2a"
+      ;;
+    linux/amd64)
+      archive="libwebp-1.6.0-linux-x86-64.tar.gz"
+      expected_hash="1c5ffab71efecefa0e3c23516c3a3a1dccb45cc310ae1095c6f14ae268e38067"
+      ;;
+    linux/arm64)
+      archive="libwebp-1.6.0-linux-aarch64.tar.gz"
+      expected_hash="69f5eebe203e0f3942fe37986209a1725741be19c152950a4283b376c95ec798"
+      ;;
+    *) return 1 ;;
+  esac
+  log "Downloading optional cwebp from ${archive} ..."
+  archive_path="${tmp_dir}/${archive}"
+  download_file "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/${archive}" "$archive_path" 60 || return 1
+  actual_hash="$(compute_sha256 "$archive_path")" || return 1
+  if [ "$actual_hash" != "$expected_hash" ]; then
+    printf 'SHA-256 mismatch for %s. Skipping cwebp.\n' "$archive" >&2
+    return 1
+  fi
+
+  member="$(tar -tzf "$archive_path" | awk '/^[^/]+\/bin\/cwebp$/ { print; exit }')"
+  [ -n "$member" ] || return 1
+  tmp_bin="$(mktemp "${install_dir}/.cwebp.XXXXXXXX")" || return 1
+  trap 'rm -f "$tmp_bin"' EXIT
+  tar -xOzf "$archive_path" "$member" > "$tmp_bin" || return 1
+  [ -s "$tmp_bin" ] || return 1
+  chmod 755 "$tmp_bin" || return 1
+  mv -f "$tmp_bin" "${install_dir}/cwebp" || return 1
+  log "Installed verified cwebp to ${install_dir}/cwebp"
+)
 
 main() {
   os="$(detect_os)"
@@ -155,6 +205,10 @@ main() {
 
   log "Installed wlp to ${install_dir}/wlp"
   "${install_dir}/wlp" version
+
+  if [ "${WLP_SKIP_CWEBP:-0}" != "1" ]; then
+    install_cwebp || printf '%s\n' "Warning: Could not install cwebp. wlp will use built-in image compression." >&2
+  fi
 
   case ":${PATH:-}:" in
     *":${install_dir}:"*) ;;

@@ -3,7 +3,8 @@ param(
     [string]$Version = $(if ($env:WLP_VERSION) { $env:WLP_VERSION } else { "latest" }),
     [string]$InstallDir = $(if ($env:WLP_INSTALL_DIR) { $env:WLP_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\wlp" }),
     [string]$Repo = $(if ($env:WLP_REPO) { $env:WLP_REPO } else { "Sheyiyuan/well-laid-plans" }),
-    [string]$GitHubUrl = $(if ($env:WLP_GITHUB_URL) { $env:WLP_GITHUB_URL } else { "https://github.com" })
+    [string]$GitHubUrl = $(if ($env:WLP_GITHUB_URL) { $env:WLP_GITHUB_URL } else { "https://github.com" }),
+    [switch]$SkipCwebp = ($env:WLP_SKIP_CWEBP -eq "1")
 )
 
 Set-StrictMode -Version Latest
@@ -40,7 +41,8 @@ function Get-TargetArch {
 function Invoke-DownloadFile {
     param(
         [Parameter(Mandatory = $true)][string]$Uri,
-        [Parameter(Mandatory = $true)][string]$OutFile
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [int]$TimeoutSec = 0
     )
     $params = @{
         Uri     = $Uri
@@ -49,6 +51,9 @@ function Invoke-DownloadFile {
     }
     if ($PSVersionTable.PSVersion.Major -lt 6) {
         $params["UseBasicParsing"] = $true
+    }
+    if ($TimeoutSec -gt 0) {
+        $params["TimeoutSec"] = $TimeoutSec
     }
     Invoke-WebRequest @params
 }
@@ -140,6 +145,34 @@ function Add-ToUserPathIfMissing {
     }
 }
 
+function Install-Cwebp {
+    $destination = Join-Path $InstallDir "cwebp.exe"
+    if ((Test-Path -LiteralPath $destination -PathType Leaf) -or (Get-Command cwebp -CommandType Application -ErrorAction SilentlyContinue)) {
+        return
+    }
+
+    # The Windows x64 build also runs under emulation on ARM64.
+    $archive = "libwebp-1.6.0-windows-x64.zip"
+    $archivePath = Join-Path $tempDir $archive
+    $expectedHash = "48886f506b21f62e4661f0f4cbfca19800897c385128e8902542d29a950c93f1"
+    Write-Host "Downloading optional cwebp from $archive ..."
+    Invoke-DownloadFile -Uri "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/$archive" -OutFile $archivePath -TimeoutSec 60
+    $actualHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actualHash -ne $expectedHash) {
+        throw "SHA-256 mismatch for $archive"
+    }
+
+    $webpDir = Join-Path $tempDir "libwebp"
+    Expand-Archive -LiteralPath $archivePath -DestinationPath $webpDir
+    $binary = Get-ChildItem -LiteralPath $webpDir -Recurse -File -Filter "cwebp.exe" |
+        Where-Object { $_.Directory.Name -eq "bin" } | Select-Object -First 1
+    if (-not $binary) {
+        throw "Archive does not contain bin\cwebp.exe"
+    }
+    Copy-Item -LiteralPath $binary.FullName -Destination $destination
+    Write-Host "Installed verified cwebp to $destination"
+}
+
 $arch = Get-TargetArch
 if ($Version -eq "latest") {
     $tag = Resolve-LatestTag -RepoName $Repo -BaseGitHubUrl $GitHubUrl
@@ -198,6 +231,14 @@ try {
 
     Write-Host "Installed wlp to $exePath"
     & $exePath version
+
+    if (-not $SkipCwebp) {
+        try {
+            Install-Cwebp
+        } catch {
+            Write-Warning "Could not install cwebp. wlp will use built-in image compression. $($_.Exception.Message)"
+        }
+    }
 } finally {
     if (Test-Path -Path $tempDir) {
         Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue

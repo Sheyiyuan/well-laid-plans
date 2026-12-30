@@ -40,6 +40,7 @@ pkgdesc="Agent-native Go CLI (wlp) and companion Agent Skill for Well-Laid Plans
 arch=('x86_64' 'aarch64')
 url="https://github.com/Sheyiyuan/well-laid-plans"
 license=('MIT')
+depends=('libwebp-utils')
 provides=('well-laid-plans-cli' 'wlp')
 conflicts=('well-laid-plans-cli' 'wlp')
 options=('!strip' '!debug')

@@ -217,6 +217,49 @@ func renderTaskDetail(w io.Writer, detail client.TaskDetailResponse) {
 			fmt.Fprintf(w, "  [%s] %s\n", n.CreatedAt, n.Content)
 		}
 	}
+	if len(detail.Attachments) > 0 {
+		fmt.Fprintf(w, "\nAttachments (%d):\n", len(detail.Attachments))
+		for _, a := range detail.Attachments {
+			fmt.Fprintf(w, "  %s  %s  %s  %s\n", a.ID, a.Filename, humanSize(a.SizeBytes), a.URL)
+		}
+	}
+}
+
+func humanSize(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	case n >= 1024:
+		return fmt.Sprintf("%.0f KiB", float64(n)/1024)
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func renderAttachmentUpload(w io.Writer, resp client.AttachmentUploadResponse, stats compressionStats, markdown string) {
+	a := resp.Attachment
+	size := humanSize(int64(stats.FinalBytes))
+	if stats.Compressed {
+		size = fmt.Sprintf("%s -> %s via %s", humanSize(int64(stats.OriginalBytes)), size, stats.Encoder)
+	}
+	fmt.Fprintf(w, "Attached %s  %s  (%s)\nURL: %s\nMarkdown: %s\n", a.ID, a.Filename, size, a.URL, markdown)
+	if resp.Note != nil {
+		renderNote(w, *resp.Note)
+	}
+}
+
+func renderAttachmentList(w io.Writer, attachments []client.TaskAttachment) {
+	if len(attachments) == 0 {
+		fmt.Fprintln(w, "No attachments found.")
+		return
+	}
+	tbl := &output.Table{Headers: []string{"ID", "FILENAME", "TYPE", "SIZE", "DRIVER", "URL", "CREATED"}}
+	for _, a := range attachments {
+		tbl.Rows = append(tbl.Rows, []string{
+			a.ID, a.Filename, a.ContentType, humanSize(a.SizeBytes), a.StorageDriver, a.URL, a.CreatedAt,
+		})
+	}
+	tbl.Render(w)
 }
 
 func renderNote(w io.Writer, n client.TaskNote) {
