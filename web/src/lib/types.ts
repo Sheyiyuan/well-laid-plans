@@ -63,6 +63,62 @@ export interface TaskNote {
   createdAt: string;
 }
 
+export type StorageDriver = "r2" | "s3" | "webdav" | "local";
+export type StorageDriverMode = "auto" | StorageDriver;
+
+export interface StorageStatus {
+  enabled: boolean;
+  driver: StorageDriver | null;
+  maxBytes: number;
+}
+
+export interface SanitizedStorageConfig {
+  driver: StorageDriverMode;
+  effectiveDriver: StorageDriver | null;
+  enabled: boolean;
+  managedByEnv: boolean;
+  availableBuiltins: StorageDriver[];
+  maxBytes: number;
+  s3: {
+    endpoint: string;
+    region: string;
+    bucket: string;
+    accessKeyId: string;
+    hasSecretAccessKey: boolean;
+    prefix: string;
+    forcePathStyle: boolean;
+  } | null;
+  webdav: {
+    url: string;
+    username: string;
+    hasPassword: boolean;
+    basePath: string;
+  } | null;
+}
+
+export interface StorageConfigInput {
+  driver: StorageDriverMode;
+  s3?: Omit<NonNullable<SanitizedStorageConfig["s3"]>, "hasSecretAccessKey"> & {
+    secretAccessKey?: string;
+    clearSecret?: boolean;
+  };
+  webdav?: Omit<NonNullable<SanitizedStorageConfig["webdav"]>, "hasPassword"> & {
+    password?: string;
+    clearPassword?: boolean;
+  };
+}
+
+export interface TaskAttachment {
+  id: string;
+  taskCode: string;
+  filename: string;
+  contentType: "image/png" | "image/jpeg" | "image/webp" | "image/gif";
+  sizeBytes: number;
+  storageDriver: StorageDriver;
+  url: string;
+  createdAt: string;
+}
+
 export interface EpicInfo {
   name: string;
   total: number;

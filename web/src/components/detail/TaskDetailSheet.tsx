@@ -3,12 +3,16 @@ import {
   AlertTriangle,
   Archive,
   ArchiveRestore,
+  Copy,
+  ImagePlus,
+  LoaderCircle,
   Lock,
   RefreshCw,
   Trash2,
   X,
 } from "lucide-react";
-import { MarkdownPreview } from "@/components/MarkdownPreview";
+import { ImageLightbox } from "@/components/ImageLightbox";
+import { attachmentMarkdown, MarkdownPreview } from "@/components/MarkdownPreview";
 import {
   BucketPill,
   PriorityPill,
@@ -56,17 +60,25 @@ import {
   URGENCY_META,
 } from "@/lib/constants";
 import {
+  formatFileSize,
   getBucketLabel,
   getTaskTypeLabel,
   getUrgencyLabel,
   t as translateCurrent,
   useI18n,
 } from "@/lib/i18n";
+import {
+  clipboardImage,
+  compressImageForUpload,
+  IMAGE_TYPES,
+} from "@/lib/imageCompress";
 import type {
   Bucket,
   Priority,
   Project,
+  StorageStatus,
   Task,
+  TaskAttachment,
   TaskNote,
   TaskType,
   UpdateTaskInput,
@@ -129,6 +141,9 @@ export function TaskDetailSheet({
   const toast = useToast();
   const { locale, t } = useI18n();
   const sheetContentRef = useRef<HTMLDivElement | null>(null);
+  const detailEditorRef = useRef<HTMLTextAreaElement>(null);
+  const imagePickerRef = useRef<HTMLInputElement>(null);
+  const detailUploadRef = useRef<Promise<PatchFieldResult> | null>(null);
   const savedDraftRef = useRef<SavedDraft | null>(null);
   const dirtyFieldsRef = useRef<
     Set<"title" | "epic" | "nextAction" | "detailMd">
@@ -149,6 +164,9 @@ export function TaskDetailSheet({
     initialTask ?? null
   );
   const [notes, setNotes] = useState<TaskNote[]>([]);
+  const [attachments, setAttachments] = useState<TaskAttachment[]>([]);
+  const [storage, setStorage] = useState<StorageStatus | null>(null);
+  const [uploading, setUploading] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [detailLoaded, setDetailLoaded] = useState(
@@ -246,6 +264,11 @@ export function TaskDetailSheet({
   }, []);
 
   useEffect(() => {
+    setAttachments([]);
+    setStorage(null);
+    setUploading(false);
+    detailUploadRef.current = null;
+    setNotes([]);
     if (!taskCode) {
       latestUpdatedAtRef.current = undefined;
       bgReloadTargetRef.current = null;
@@ -254,7 +277,6 @@ export function TaskDetailSheet({
       patchQueueRef.current = Promise.resolve();
       pendingPatchesRef.current = 0;
       setDetailTask(null);
-      setNotes([]);
       setDetailLoaded(false);
       setLoadFailed(false);
       setHasConflict(false);
@@ -304,7 +326,6 @@ export function TaskDetailSheet({
       };
     } else {
       setDetailTask(null);
-      setNotes([]);
       setTitle("");
       setEpic("");
       setNextAction("");
@@ -314,8 +335,17 @@ export function TaskDetailSheet({
     }
 
     api
+      .getStorageStatus()
+      .then((status) => {
+        if (!cancelled) setStorage(status);
+      })
+      .catch(() => {
+        // Keep the editor usable when storage is unavailable.
+      });
+
+    api
       .getTaskDetail(taskCode)
-      .then(({ task, notes: fetchedNotes }) => {
+      .then(({ task, notes: fetchedNotes, attachments }) => {
         if (cancelled) return;
         const md = task.detailMd ?? task.description ?? "";
         const dirty = dirtyFieldsRef.current;
@@ -355,6 +385,7 @@ export function TaskDetailSheet({
           return task;
         });
         setNotes(fetchedNotes);
+        setAttachments(attachments);
         if (!dirty.has("title")) {
           setTitle(task.title);
         }
@@ -421,6 +452,7 @@ export function TaskDetailSheet({
     if (
       dirtyFieldsRef.current.size > 0 ||
       pendingPatchesRef.current > 0 ||
+      detailUploadRef.current ||
       conflictRef.current ||
       noteBusyRef.current
     ) {
@@ -432,7 +464,7 @@ export function TaskDetailSheet({
 
     api
       .getTaskDetail(taskCode)
-      .then(({ task, notes: fetchedNotes }) => {
+      .then(({ task, notes: fetchedNotes, attachments }) => {
         if (cancelled || !sameTaskCode(activeTaskCodeRef.current, taskCode)) {
           return;
         }
@@ -440,6 +472,10 @@ export function TaskDetailSheet({
         if (
           dirtyFieldsRef.current.size > 0 ||
           pendingPatchesRef.current > 0 ||
+          detailUploadRef.current ||
+          (task.updatedAt &&
+            latestUpdatedAtRef.current &&
+            task.updatedAt < latestUpdatedAtRef.current) ||
           conflictRef.current ||
           noteBusyRef.current
         ) {
@@ -449,6 +485,7 @@ export function TaskDetailSheet({
         latestUpdatedAtRef.current = task.updatedAt;
         setDetailTask(task);
         setNotes(fetchedNotes);
+        setAttachments(attachments);
         setTitle(task.title);
         setEpic(task.epic ?? "");
         setNextAction(task.nextAction ?? "");
@@ -492,6 +529,15 @@ export function TaskDetailSheet({
     };
     savedDraftRef.current = baseline;
     return baseline;
+  }
+
+  function enqueueMutation<T>(run: () => Promise<T>): Promise<T> {
+    const next = patchQueueRef.current.then(run, run);
+    patchQueueRef.current = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
   }
 
   function patchField(patch: UpdateTaskInput): Promise<PatchFieldResult> {
@@ -705,20 +751,18 @@ export function TaskDetailSheet({
       }
     };
 
-    const next = patchQueueRef.current.then(runQueued, runQueued);
-    patchQueueRef.current = next.then(
-      () => undefined,
-      () => undefined
-    );
-    return next;
+    return enqueueMutation(runQueued);
   }
 
   async function handleReloadLatest() {
     if (!taskCode || reloadingLatest) return;
     setReloadingLatest(true);
     try {
-      const { task, notes: fetchedNotes } = await api.getTaskDetail(taskCode);
+      const { task, notes: fetchedNotes, attachments } =
+        await api.getTaskDetail(taskCode);
+      if (!sameTaskCode(activeTaskCodeRef.current, taskCode)) return;
       applyFreshDetail(task, fetchedNotes);
+      setAttachments(attachments);
       onRefreshWorkspace?.();
     } catch (err) {
       if (conflictTask && sameTaskCode(conflictTask.code, taskCode)) {
@@ -783,6 +827,10 @@ export function TaskDetailSheet({
 
   async function flushPendingDrafts(): Promise<PatchFieldResult> {
     if (hasConflict || conflictRef.current) return "ok";
+    if (detailUploadRef.current) {
+      const result = await detailUploadRef.current;
+      if (result !== "ok") return result;
+    }
     const saved = getBaselineDraft();
     if (!liveTask || !saved) return "ok";
     const patch: UpdateTaskInput = {};
@@ -798,8 +846,9 @@ export function TaskDetailSheet({
     if (nextAct !== saved.nextAction) {
       patch.nextAction = nextAct;
     }
-    if (detailLoaded && detailMd !== saved.detailMd) {
-      patch.detailMd = detailMd;
+    const currentMd = draftValuesRef.current.detailMd;
+    if (detailLoaded && currentMd !== saved.detailMd) {
+      patch.detailMd = currentMd;
     }
     if (Object.keys(patch).length > 0) {
       return await patchField(patch);
@@ -810,51 +859,184 @@ export function TaskDetailSheet({
 
   async function handleRequestClose() {
     const result = await flushPendingDrafts();
-    if (result === "conflict") return;
+    if (result !== "ok") return;
     onClose();
   }
 
-  function handleAddNote(content: string): Promise<boolean> {
-    if (!liveTask) return Promise.resolve(false);
-    const targetCode = liveTask.code;
-    const runQueuedNote = async (): Promise<boolean> => {
-      try {
-        const { note, taskUpdatedAt } = await api.addTaskNote(
-          targetCode,
-          content
+  function recordActivity(
+    code: string,
+    { taskUpdatedAt, note, attachment }: {
+      taskUpdatedAt: string;
+      note?: TaskNote | null;
+      attachment?: TaskAttachment;
+    }
+  ) {
+    if (sameTaskCode(activeTaskCodeRef.current, code)) {
+      if (note) setNotes((prev) => [note, ...prev]);
+      if (attachment) setAttachments((prev) => [...prev, attachment]);
+      if (!latestUpdatedAtRef.current || taskUpdatedAt > latestUpdatedAtRef.current) {
+        latestUpdatedAtRef.current = taskUpdatedAt;
+        setDetailTask((prev) =>
+          prev && sameTaskCode(prev.code, code)
+            ? { ...prev, updatedAt: taskUpdatedAt }
+            : prev
         );
-        if (sameTaskCode(activeTaskCodeRef.current, targetCode)) {
-          setNotes((prev) => [note, ...prev]);
-          if (
-            !latestUpdatedAtRef.current ||
-            taskUpdatedAt > latestUpdatedAtRef.current
-          ) {
-            latestUpdatedAtRef.current = taskUpdatedAt;
-          }
-          setDetailTask((prev) =>
-            prev && sameTaskCode(prev.code, targetCode)
-              ? { ...prev, updatedAt: taskUpdatedAt }
-              : prev
-          );
+      }
+    }
+    onTaskUpdatedAtChange?.(code, taskUpdatedAt);
+  }
+
+  async function uploadImage(code: string, file: File, note?: string) {
+    if (!IMAGE_TYPES.includes(file.type)) {
+      throw new Error(t("image.unsupported"));
+    }
+    const compressed = await compressImageForUpload(file);
+    if (storage && compressed.size > storage.maxBytes) {
+      throw new Error(
+        t("image.tooLarge", { size: formatFileSize(storage.maxBytes, locale) })
+      );
+    }
+    const result = await api.uploadTaskAttachment(
+      code,
+      compressed,
+      note === undefined ? undefined : { note: note || compressed.name }
+    );
+    recordActivity(code, result);
+    return result.attachment;
+  }
+
+  function handleAddNote(content: string, file?: File): Promise<boolean> {
+    if (!liveTask) return Promise.resolve(false);
+    const code = liveTask.code;
+    return enqueueMutation(async () => {
+      try {
+        if (file) {
+          await uploadImage(code, file, content);
+        } else {
+          recordActivity(code, await api.addTaskNote(code, content));
         }
-        onTaskUpdatedAtChange?.(targetCode, taskUpdatedAt);
         return true;
       } catch (err) {
         if (!isUnauthorizedError(err)) {
           toast.error(
-            getErrorMessage(err, translateCurrent("detail.addNoteError"))
+            getErrorMessage(err, t(file ? "image.uploadError" : "detail.addNoteError"))
           );
         }
         return false;
       }
-    };
+    });
+  }
 
-    const next = patchQueueRef.current.then(runQueuedNote, runQueuedNote);
-    patchQueueRef.current = next.then(
-      () => undefined,
-      () => undefined
-    );
-    return next;
+  const storageEnabled = !!storage?.enabled && !loading && detailLoaded;
+  const canInsertImage = storageEnabled && !uploading && !hasConflict;
+
+  function insertDescriptionImage(file: File) {
+    if (!liveTask || !canInsertImage || detailUploadRef.current) return;
+    const code = liveTask.code;
+    const editor = detailEditorRef.current;
+    const start = editor?.selectionStart ?? detailMd.length;
+    const end = editor?.selectionEnd ?? start;
+    setUploading(true);
+
+    // Queue the upload with other writes, then enqueue its Markdown patch
+    // separately so it uses the version returned by the upload.
+    const upload = enqueueMutation(async () => {
+      if (conflictRef.current) return null;
+      return uploadImage(code, file);
+    });
+    const pending = upload
+      .then((attachment): Promise<PatchFieldResult> | PatchFieldResult => {
+        if (!attachment) return "conflict";
+        if (
+          !sameTaskCode(activeTaskCodeRef.current, code) ||
+          detailUploadRef.current !== pending
+        ) {
+          return "error";
+        }
+        const md = draftValuesRef.current.detailMd;
+        const snippet = `\n${attachmentMarkdown(attachment)}\n`;
+        // Do not replace text typed while the upload was in flight.
+        const from = md === detailMd
+          ? start
+          : (detailEditorRef.current?.selectionStart ?? md.length);
+        const to = md === detailMd ? end : from;
+        const nextMd = md.slice(0, from) + snippet + md.slice(to);
+        draftValuesRef.current.detailMd = nextMd;
+        dirtyFieldsRef.current.add("detailMd");
+        setDetailMd(nextMd);
+        setDescTab("edit");
+        requestAnimationFrame(() => {
+          const input = detailEditorRef.current;
+          if (!input || input.value !== nextMd) return;
+          const caret = from + snippet.length;
+          input.setSelectionRange(caret, caret);
+          if (!document.activeElement?.matches("input, textarea")) input.focus();
+        });
+        return patchField({ detailMd: nextMd });
+      })
+      .catch((err): PatchFieldResult => {
+        if (!isUnauthorizedError(err)) {
+          toast.error(getErrorMessage(err, t("image.uploadError")));
+        }
+        return "error";
+      })
+      .finally(() => {
+        if (detailUploadRef.current === pending) {
+          detailUploadRef.current = null;
+          setUploading(false);
+        }
+      });
+    detailUploadRef.current = pending;
+  }
+
+  function handleDragOver(e: React.DragEvent) {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = canInsertImage ? "copy" : "none";
+  }
+
+  function handleDrop(e: React.DragEvent) {
+    if (!e.dataTransfer.files.length) return;
+    e.preventDefault();
+    insertDescriptionImage(e.dataTransfer.files[0]);
+  }
+
+  async function copyMarkdown(attachment: TaskAttachment) {
+    try {
+      await navigator.clipboard.writeText(attachmentMarkdown(attachment));
+      toast.success(t("image.copied"));
+    } catch {
+      toast.error(t("image.copyFailed"));
+    }
+  }
+
+  async function deleteAttachment(attachment: TaskAttachment) {
+    const ok = await confirm({
+      title: t("image.deleteTitle", { name: attachment.filename }),
+      detail: t("image.deleteDetail"),
+      confirmText: t("common.delete"),
+    });
+    if (!ok) return;
+    const code = attachment.taskCode;
+    await enqueueMutation(async () => {
+      try {
+        await api.deleteAttachment(attachment.id);
+      } catch (err) {
+        if (!isUnauthorizedError(err)) {
+          toast.error(getErrorMessage(err, t("image.deleteError")));
+        }
+        return;
+      }
+      if (!sameTaskCode(activeTaskCodeRef.current, code)) return;
+      setAttachments((prev) => prev.filter((item) => item.id !== attachment.id));
+      // DELETE advances the task version but only returns { ok: true }.
+      try {
+        const { task } = await api.getTaskDetail(code);
+        if (task.updatedAt) recordActivity(code, { taskUpdatedAt: task.updatedAt });
+      } catch {
+        onRefreshWorkspace?.();
+      }
+    });
   }
 
   async function handleDeleteNote(noteId: string): Promise<void> {
@@ -874,7 +1056,7 @@ export function TaskDetailSheet({
   async function handleArchive() {
     if (!liveTask) return;
     const result = await flushPendingDrafts();
-    if (result === "conflict") return;
+    if (result !== "ok") return;
     const updated = await onArchiveTask(liveTask.code, true);
     if (updated) onClose();
   }
@@ -961,7 +1143,7 @@ export function TaskDetailSheet({
                           <span
                             className="h-1.5 w-1.5 rounded-full shrink-0 opacity-80"
                             style={{
-                              backgroundColor: project?.color || "#52525B",
+                              backgroundColor: project?.color || "var(--wlp-text-muted)",
                             }}
                           />
                           <span className="truncate">
@@ -976,7 +1158,7 @@ export function TaskDetailSheet({
                           <span className="inline-flex items-center gap-2">
                             <span
                               className="h-1.5 w-1.5 rounded-full shrink-0"
-                              style={{ backgroundColor: p.color || "#52525B" }}
+                              style={{ backgroundColor: p.color || "var(--wlp-text-muted)" }}
                             />
                             <span className="truncate">{p.name}</span>
                           </span>
@@ -989,7 +1171,7 @@ export function TaskDetailSheet({
                     <span className="inline-flex items-center gap-1.5 text-[12px] text-fg-muted">
                       <span
                         className="h-1.5 w-1.5 rounded-full opacity-75"
-                        style={{ backgroundColor: project.color || "#52525B" }}
+                        style={{ backgroundColor: project.color || "var(--wlp-text-muted)" }}
                       />
                       <span className="max-w-[110px] truncate">
                         {project.name}
@@ -1280,10 +1462,41 @@ export function TaskDetailSheet({
                     if (detailLoaded) setDescTab(v as "edit" | "preview");
                   }}
                 >
-                  <div className="flex items-center justify-between">
-                    <span className="text-[11.5px] font-medium text-fg-muted">
+                  <div className="flex items-center gap-1.5">
+                    <span className="mr-auto text-[11.5px] font-medium text-fg-muted">
                       {t("detail.description")}
                     </span>
+                    {storageEnabled && (
+                      <>
+                        <input
+                          ref={imagePickerRef}
+                          type="file"
+                          accept={IMAGE_TYPES.join(",")}
+                          hidden
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (file) insertDescriptionImage(file);
+                            e.target.value = "";
+                          }}
+                        />
+                        <Button
+                          type="button"
+                          size="icon-sm"
+                          variant="ghost"
+                          className="text-fg-muted"
+                          disabled={!canInsertImage}
+                          title={t(uploading ? "image.uploading" : "image.upload")}
+                          aria-label={t(uploading ? "image.uploading" : "image.upload")}
+                          onClick={() => imagePickerRef.current?.click()}
+                        >
+                          {uploading ? (
+                            <LoaderCircle className="h-4 w-4 animate-spin" />
+                          ) : (
+                            <ImagePlus className="h-4 w-4" />
+                          )}
+                        </Button>
+                      </>
+                    )}
                     <TabsList>
                       <TabsTrigger value="edit" disabled={!detailLoaded}>
                         {t("detail.tabEdit")}
@@ -1296,20 +1509,32 @@ export function TaskDetailSheet({
 
                   <TabsContent value="edit" className="mt-1.5">
                     <Textarea
+                      ref={detailEditorRef}
                       value={detailMd}
                       disabled={!detailLoaded}
+                      onPaste={(e) => {
+                        if (!storageEnabled) return;
+                        const file = clipboardImage(e.clipboardData);
+                        if (!file) return;
+                        e.preventDefault();
+                        insertDescriptionImage(file);
+                      }}
+                      onDragOver={handleDragOver}
+                      onDrop={handleDrop}
                       onChange={(e) => {
                         dirtyFieldsRef.current.add("detailMd");
                         setDetailMd(e.target.value);
                       }}
                       onBlur={handleSaveDetailMd}
-                      placeholder="Markdown"
+                      placeholder={t("detail.markdown")}
                       className="min-h-[150px] font-mono text-[12.5px] leading-relaxed"
                     />
                   </TabsContent>
 
                   <TabsContent value="preview" className="mt-1.5">
                     <div
+                      onDragOver={handleDragOver}
+                      onDrop={handleDrop}
                       onDoubleClick={() => {
                         if (detailLoaded) setDescTab("edit");
                       }}
@@ -1330,16 +1555,67 @@ export function TaskDetailSheet({
                           </p>
                         )
                       ) : (
-                        <MarkdownPreview content={detailMd} />
+                        <MarkdownPreview content={detailMd} attachments={attachments} />
                       )}
                     </div>
                   </TabsContent>
                 </Tabs>
               </div>
 
+              {attachments.length > 0 && (
+                <section className="space-y-2">
+                  <h3 className="text-[11.5px] font-medium text-fg-muted">
+                    {t("image.attachments")}
+                  </h3>
+                  <div className="flex flex-wrap gap-2">
+                    {attachments.map((item) => (
+                      <div key={item.id} className="flex w-24 flex-col gap-0.5">
+                        <ImageLightbox
+                          src={item.url}
+                          filename={item.filename}
+                          sizeBytes={item.sizeBytes}
+                          thumbnailClassName="h-16 w-24"
+                        />
+                        <div className="flex items-center justify-between">
+                          <span
+                            title={item.filename}
+                            className="min-w-0 truncate text-[11px] text-fg-muted"
+                          >
+                            {item.filename}
+                          </span>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            className="h-6 w-6 shrink-0 text-fg-muted"
+                            title={t("image.copyMarkdown")}
+                            aria-label={t("image.copyMarkdown")}
+                            onClick={() => void copyMarkdown(item)}
+                          >
+                            <Copy className="h-3 w-3" />
+                          </Button>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-sm"
+                            className="h-6 w-6 shrink-0 text-fg-muted hover:text-danger"
+                            title={t("image.delete")}
+                            aria-label={t("image.delete")}
+                            onClick={() => void deleteAttachment(item)}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               {/* Progress Notes Stream */}
               <TaskNotesList
                 notes={notes}
+                attachments={attachments}
                 loading={loading}
                 onDeleteNote={handleDeleteNote}
               />
@@ -1348,6 +1624,7 @@ export function TaskDetailSheet({
             {/* Bottom Note Composer */}
             <TaskNoteComposer
               key={liveTask.code}
+              storageEnabled={storageEnabled}
               onAddNote={handleAddNote}
               onBusyChange={handleNoteBusyChange}
             />

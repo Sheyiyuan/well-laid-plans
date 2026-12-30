@@ -11,6 +11,9 @@ import { useI18n } from "@/lib/i18n";
 import { ApiKeysTab } from "./ApiKeysTab";
 import { GeneralTab } from "./GeneralTab";
 import { PasswordTab } from "./PasswordTab";
+import { StorageTab } from "./StorageTab";
+
+type SettingsTab = "general" | "keys" | "password" | "storage";
 
 interface SettingsDialogProps {
   open: boolean;
@@ -28,7 +31,7 @@ export function SettingsDialog({
   onDataChanged,
 }: SettingsDialogProps) {
   const { t } = useI18n();
-  const [tab, setTab] = useState<"general" | "keys" | "password">("general");
+  const [tab, setTab] = useState<SettingsTab>("general");
 
   useEffect(() => {
     if (open) {
@@ -55,11 +58,11 @@ export function SettingsDialog({
 
         <Tabs
           value={tab}
-          onValueChange={(v) => setTab(v as "general" | "keys" | "password")}
+          onValueChange={(v) => setTab(v as SettingsTab)}
           className="flex min-h-0 flex-1 flex-col"
         >
-          <div className="shrink-0 px-5 pb-3">
-            <TabsList className="w-full">
+          <div className="shrink-0 px-3 pb-3 sm:px-5">
+            <TabsList className="w-full max-sm:[&>button]:px-1">
               <TabsTrigger value="general" className="flex-1">
                 {t("settings.tabGeneral")}
               </TabsTrigger>
@@ -71,6 +74,9 @@ export function SettingsDialog({
                   {t("settings.tabPassword")}
                 </TabsTrigger>
               )}
+              <TabsTrigger value="storage" className="flex-1">
+                {t("settings.tabStorage")}
+              </TabsTrigger>
             </TabsList>
           </div>
 
@@ -88,6 +94,10 @@ export function SettingsDialog({
                 <PasswordTab open={open} />
               </TabsContent>
             )}
+
+            <TabsContent value="storage" className="h-full">
+              <StorageTab open={open} />
+            </TabsContent>
           </div>
         </Tabs>
       </DialogContent>

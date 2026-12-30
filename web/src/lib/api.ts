@@ -8,7 +8,12 @@ import type {
   ExternalRef,
   FilterState,
   Project,
+  SanitizedStorageConfig,
+  StorageConfigInput,
+  StorageDriver,
+  StorageStatus,
   Task,
+  TaskAttachment,
   TaskNote,
   TasksResponse,
   UpdateTaskInput,
@@ -173,7 +178,11 @@ async function request<T>(
 ): Promise<T> {
   const { skipUnauthorized, ...fetchInit } = init ?? {};
   const headers = new Headers(fetchInit.headers);
-  if (!headers.has("Content-Type") && fetchInit.body !== undefined) {
+  if (
+    !headers.has("Content-Type") &&
+    fetchInit.body !== undefined &&
+    !(fetchInit.body instanceof FormData)
+  ) {
     headers.set("Content-Type", "application/json");
   }
 
@@ -252,7 +261,67 @@ function buildQueryParams(
   return qs ? `?${qs}` : "";
 }
 
+let storageStatusCache: {
+  expiresAt: number;
+  result: Promise<StorageStatus>;
+} | null = null;
+
+function storageConfigBody(input?: StorageConfigInput) {
+  if (!input) return "{}";
+  const { driver, s3, webdav } = input;
+  return JSON.stringify({
+    driver,
+    s3:
+      driver === "s3" && s3
+        ? { ...s3, secretAccessKey: s3.secretAccessKey || undefined }
+        : undefined,
+    webdav:
+      driver === "webdav" && webdav
+        ? { ...webdav, password: webdav.password || undefined }
+        : undefined,
+  });
+}
+
 export const api = {
+  getStorageStatus(): Promise<StorageStatus> {
+    if (storageStatusCache && storageStatusCache.expiresAt > Date.now()) {
+      return storageStatusCache.result;
+    }
+    const result = request<{ status: StorageStatus } | StorageStatus>(
+      "/api/storage/status"
+    ).then((res) => ("status" in res ? res.status : res));
+    storageStatusCache = { expiresAt: Date.now() + 30_000, result };
+    result.catch(() => {
+      if (storageStatusCache?.result === result) storageStatusCache = null;
+    });
+    return result;
+  },
+
+  async getStorageConfig(): Promise<SanitizedStorageConfig> {
+    const res = await request<{ config: SanitizedStorageConfig }>(
+      "/api/storage/config"
+    );
+    return res.config;
+  },
+
+  async updateStorageConfig(
+    input: StorageConfigInput
+  ): Promise<SanitizedStorageConfig> {
+    const res = await request<{ config: SanitizedStorageConfig }>(
+      "/api/storage/config",
+      { method: "PATCH", body: storageConfigBody(input) }
+    );
+    storageStatusCache = null;
+    return res.config;
+  },
+
+  testStorageConnection(input?: StorageConfigInput) {
+    return request<{ ok: boolean; driver: StorageDriver | null; message: string }>(
+      "/api/storage/test",
+      { method: "POST", body: storageConfigBody(input) }
+    );
+  },
+
   async getProjects(signal?: AbortSignal): Promise<Project[]> {
     const res = await request<{ projects: Project[] }>("/api/projects", {
       signal,
@@ -320,16 +389,42 @@ export const api = {
     return typeof res.total === "number" ? res.total : (res.tasks ?? []).length;
   },
 
-  async getTaskDetail(
-    code: string
-  ): Promise<{ task: Task; notes: TaskNote[] }> {
-    const res = await request<{ task: Task; notes: TaskNote[] }>(
-      `/api/tasks/${encodeURIComponent(code)}`
-    );
+  async getTaskDetail(code: string) {
+    const res = await request<{
+      task: Task;
+      notes: TaskNote[];
+      attachments?: TaskAttachment[];
+    }>(`/api/tasks/${encodeURIComponent(code)}`);
     return {
       task: normalizeTask(res.task),
       notes: res.notes ?? [],
+      attachments: res.attachments ?? [],
     };
+  },
+
+  uploadTaskAttachment(
+    code: string,
+    file: File,
+    opts?: { filename?: string; note?: string }
+  ) {
+    const body = new FormData();
+    body.append("file", file);
+    if (opts?.filename) body.append("filename", opts.filename);
+    if (opts?.note) body.append("note", opts.note);
+    return request<{
+      attachment: TaskAttachment;
+      note?: TaskNote | null;
+      taskUpdatedAt: string;
+    }>(`/api/tasks/${encodeURIComponent(code)}/attachments`, {
+      method: "POST",
+      body,
+    });
+  },
+
+  async deleteAttachment(id: string): Promise<void> {
+    await request<{ ok: true }>(`/api/attachments/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
   },
 
   async createTask(input: CreateTaskInput): Promise<Task> {

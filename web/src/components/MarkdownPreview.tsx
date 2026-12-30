@@ -1,10 +1,22 @@
 import * as React from "react";
+import { ImageLightbox, isSafeImageUrl } from "@/components/ImageLightbox";
+import type { TaskAttachment } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-function renderInline(text: string): React.ReactNode[] {
+export function attachmentMarkdown(attachment: TaskAttachment): string {
+  const alt = attachment.filename.replace(/[\r\n]/g, " ").replace(/[\\[\]]/g, "\\$&");
+  return `![${alt}](${attachment.url})`;
+}
+
+function inlineNodes(
+  text: string,
+  attachments: TaskAttachment[],
+  imagesOnly: boolean
+): React.ReactNode[] {
   const nodes: React.ReactNode[] = [];
-  const tokenRegex =
-    /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+  const tokenRegex = imagesOnly
+    ? /!\[((?:\\.|[^\]\\\n])*)\]\(([^\s)]+)\)/g
+    : /`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*|!?\[((?:\\.|[^\]\\\n])*)\]\(([^\s)]+)\)/g;
   let lastIndex = 0;
   let match: RegExpExecArray | null;
   let key = 0;
@@ -35,18 +47,33 @@ function renderInline(text: string): React.ReactNode[] {
           {token.slice(1, -1)}
         </em>
       );
-    } else if (match[2] && match[3]) {
+    } else if (token.startsWith("!") && isSafeImageUrl(match[2])) {
+      const src = match[2];
+      const attachment = attachments.find((item) => item.url === src);
+      nodes.push(
+        <ImageLightbox
+          key={key++}
+          src={src}
+          alt={match[1].replace(/\\([\\[\]])/g, "$1")}
+          filename={attachment?.filename}
+          sizeBytes={attachment?.sizeBytes}
+          thumbnailClassName={imagesOnly ? "max-h-32" : undefined}
+        />
+      );
+    } else if (token.startsWith("[") && /^https?:\/\//i.test(match[2])) {
       nodes.push(
         <a
           key={key++}
-          href={match[3]}
+          href={match[2]}
           target="_blank"
           rel="noreferrer noopener"
           className="text-fg underline decoration-line-strong underline-offset-2 hover:decoration-fg"
         >
-          {match[2]}
+          {match[1]}
         </a>
       );
+    } else {
+      nodes.push(token);
     }
     lastIndex = match.index + token.length;
   }
@@ -60,10 +87,22 @@ function renderInline(text: string): React.ReactNode[] {
 export function MarkdownPreview({
   content,
   className,
+  attachments = [],
+  imagesOnly = false,
 }: {
   content: string;
   className?: string;
+  attachments?: TaskAttachment[];
+  imagesOnly?: boolean;
 }) {
+  const renderInline = (text: string) => inlineNodes(text, attachments, imagesOnly);
+  if (imagesOnly) {
+    return (
+      <p className={cn("whitespace-pre-wrap break-words", className)}>
+        {renderInline(content)}
+      </p>
+    );
+  }
   const trimmed = content.trim();
   if (!trimmed) {
     return <div className={cn("h-16", className)} />;
