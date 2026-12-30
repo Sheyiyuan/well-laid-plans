@@ -1,10 +1,12 @@
 import { drizzle } from "drizzle-orm/d1";
 import { createApp, parseAllowedOrigins } from "./app.js";
 import { resolvePbkdf2Iterations } from "./core/auth.js";
+import { storageVariables, type StorageVariables } from "./core/storage.js";
 import { ensureSchema, type SqlExecutor, type SqlStatement } from "./db/init.js";
 import { schema, type SlateDb } from "./db/schema.js";
 
-export interface CfEnv {
+export interface CfEnv extends StorageVariables {
+  ATTACHMENTS?: R2Bucket;
   DB: D1Database;
   ASSETS?: Fetcher;
   WLP_TOKEN?: string;
@@ -68,6 +70,7 @@ const app = createApp<CfEnv>((c) => {
     trustProxy: c.env.WLP_TRUST_PROXY !== "0",
     pbkdf2Iterations,
     passwordPepper,
+    storageEnv: { ...storageVariables(c.env), r2Bucket: c.env.ATTACHMENTS },
     runtime: "cloudflare-workers",
   };
 });

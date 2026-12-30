@@ -7,6 +7,8 @@ import { createClient, type InArgs } from "@libsql/client";
 import { drizzle } from "drizzle-orm/libsql";
 import { createApp, parseAllowedOrigins } from "./app.js";
 import { resolvePbkdf2Iterations } from "./core/auth.js";
+import { storageVariables } from "./core/storage.js";
+import { createLocalAttachmentStore } from "./node-storage.js";
 import { ensureSchema, type SqlExecutor, type SqlStatement } from "./db/init.js";
 import { schema, type SlateDb } from "./db/schema.js";
 
@@ -81,7 +83,13 @@ const ensureReady = async () => {
   });
 };
 
+const storageEnv = {
+  ...storageVariables(process.env),
+  localStore: createLocalAttachmentStore(process.env.WLP_UPLOAD_DIR || "./data/uploads"),
+};
+
 const app = createApp(() => ({
+  storageEnv,
   db,
   executor,
   ensureReady,

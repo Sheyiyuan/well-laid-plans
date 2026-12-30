@@ -1,5 +1,6 @@
 import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 import type { BaseSQLiteDatabase } from "drizzle-orm/sqlite-core";
+import type { AttachmentMimeType, StorageDriver } from "../core/types.js";
 
 export const projects = sqliteTable(
   "projects",
@@ -57,6 +58,21 @@ export const taskNotes = sqliteTable(
   (table) => [index("idx_task_notes_task_code").on(table.taskCode)],
 );
 
+export const taskAttachments = sqliteTable(
+  "task_attachments",
+  {
+    id: text("id").primaryKey().notNull(),
+    taskCode: text("task_code").notNull(),
+    filename: text("filename").notNull(),
+    contentType: text("content_type").$type<AttachmentMimeType>().notNull(),
+    sizeBytes: integer("size_bytes").notNull(),
+    storageKey: text("storage_key").notNull().unique(),
+    storageDriver: text("storage_driver").$type<StorageDriver>().notNull(),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [index("idx_task_attachments_task_code").on(table.taskCode)],
+);
+
 export const savedViews = sqliteTable("saved_views", {
   id: text("id").primaryKey(),
   name: text("name").notNull(),
@@ -106,6 +122,7 @@ export const schema = {
   projects,
   tasks,
   taskNotes,
+  taskAttachments,
   savedViews,
   users,
   sessions,
@@ -119,6 +136,7 @@ export type SlateDb = BaseSQLiteDatabase<"async", unknown, SlateSchema>;
 export type ProjectRow = typeof projects.$inferSelect;
 export type TaskRow = typeof tasks.$inferSelect;
 export type TaskNoteRow = typeof taskNotes.$inferSelect;
+export type TaskAttachmentRow = typeof taskAttachments.$inferSelect;
 export type SavedViewRow = typeof savedViews.$inferSelect;
 export type UserRow = typeof users.$inferSelect;
 export type SessionRow = typeof sessions.$inferSelect;

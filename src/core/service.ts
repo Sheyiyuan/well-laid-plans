@@ -5,9 +5,11 @@ import {
   projects,
   savedViews,
   settings,
+  taskAttachments,
   taskNotes,
   tasks,
   type SlateDb,
+  type TaskAttachmentRow,
   type TaskRow,
 } from "../db/schema.js";
 import {
@@ -36,11 +38,28 @@ import {
   type TaskDepState,
 } from "./logic.js";
 import {
+  assertValidStorageKey,
+  detectImageFormat,
+  generateStorageKey,
+  mergeStorageConfig,
+  resolveAttachmentStore,
+  resolveStoreForDriver,
+  sanitizeFilename,
+  type AttachmentBody,
+  type StorageRuntimeEnv,
+  type StoredStorageConfig,
+} from "./storage.js";
+import {
+  MAX_ATTACHMENT_BYTES,
   MAX_BATCH_TASK_CODES,
+  MAX_IMPORT_ATTACHMENTS,
   MAX_IMPORT_NOTES,
   MAX_IMPORT_PROJECTS,
   MAX_IMPORT_TASKS,
   MAX_IMPORT_VIEWS,
+  SlateError,
+  TestStorageConfigSchema,
+  UpdateStorageConfigSchema,
   type AppSettings,
   type Bucket,
   type CreateProjectInput,
@@ -53,19 +72,26 @@ import {
   type ImportSnapshotInput,
   type IncrementalTaskInput,
   type Project,
+  type SanitizedStorageConfig,
   type SavedView,
+  type StorageDriver,
+  type StorageStatus,
   type Task,
+  type TaskAttachment,
   type TaskBatchItem,
   type TaskBatchResult,
   type TaskFilter,
   type TaskNote,
   type TaskSummary,
   type TaskWithNotes,
+  type TestStorageConfigInput,
   type UpdateSettingsInput,
+  type UpdateStorageConfigInput,
   type UpdateTaskInput,
   type WorkspaceProbe,
 } from "./types.js";
 
+const STORAGE_CONFIG_KEY = "storageConfig";
 const AUTO_ARCHIVE_DAYS_KEY = "autoArchiveDays";
 const INITIALIZED_SETTING_KEY = "initialized";
 const AUTO_ARCHIVE_THROTTLE_MS = 60_000;
@@ -108,23 +134,7 @@ export function resetAutoArchiveThrottle(): void {
   lastAutoArchiveAt = 0;
 }
 
-export class SlateError extends Error {
-  readonly status: number;
-  readonly code?: string;
-  readonly details?: Record<string, unknown>;
-
-  constructor(
-    message: string,
-    status: number,
-    opts?: { code?: string; details?: Record<string, unknown> },
-  ) {
-    super(message);
-    this.name = "SlateError";
-    this.status = status;
-    this.code = opts?.code;
-    this.details = opts?.details;
-  }
-}
+export { SlateError } from "./types.js";
 
 export interface TaskListResult<T extends Task | TaskSummary = Task> {
   tasks: T[];
@@ -148,11 +158,200 @@ function codeBindings(codes: string[]) {
     : sql`(SELECT value FROM json_each(${JSON.stringify(codes)}))`;
 }
 
+function publicAttachment(row: TaskAttachmentRow): TaskAttachment {
+  const { storageKey, ...metadata } = row;
+  return { ...metadata, url: `/api/attachments/${encodeURIComponent(row.id)}` };
+}
+
+// An upload can take long enough for another writer to advance the task clock.
+// Use the version inside the write transaction for all three timestamps.
+function touchAttachmentTask(code: string): SqlStatement {
+  const now = new Date().toISOString();
+  return {
+    sql: `UPDATE tasks SET updated_at = CASE
+            WHEN updated_at < ? THEN ?
+            ELSE COALESCE(strftime('%Y-%m-%dT%H:%M:%fZ', updated_at, '+0.001 seconds'), ?)
+          END WHERE code = ?`,
+    args: [now, now, now, code],
+  };
+}
+
 export class SlateService {
   constructor(
     private readonly db: SlateDb,
     private readonly executor: SqlExecutor,
+    private readonly storageEnv?: StorageRuntimeEnv,
   ) {}
+
+  private async storedStorageConfig(): Promise<StoredStorageConfig> {
+    const [row] = await this.db.select().from(settings)
+      .where(eq(settings.key, STORAGE_CONFIG_KEY)).limit(1);
+    if (!row) return { driver: "auto" };
+    const result = UpdateStorageConfigSchema.safeParse(safeJsonParse(row.value, null));
+    if (!result.success) throw new SlateError("Invalid saved storage configuration", 503);
+    return result.data;
+  }
+
+  async getStorageConfig(): Promise<SanitizedStorageConfig> {
+    return resolveAttachmentStore(this.storageEnv, await this.storedStorageConfig()).config;
+  }
+
+  async getStorageStatus(): Promise<StorageStatus> {
+    const { enabled, effectiveDriver, maxBytes } = await this.getStorageConfig();
+    return { enabled, driver: effectiveDriver, maxBytes };
+  }
+
+  async updateStorageConfig(input: UpdateStorageConfigInput): Promise<SanitizedStorageConfig> {
+    const saved = await this.storedStorageConfig();
+    if (resolveAttachmentStore(this.storageEnv, saved).config.managedByEnv) {
+      throw new SlateError("Storage is currently managed by server environment variables", 409);
+    }
+    const next = mergeStorageConfig(saved, UpdateStorageConfigSchema.parse(input));
+    if (next.driver === "s3" && !next.s3?.secretAccessKey) {
+      throw new SlateError("S3 configuration and secret access key required", 400);
+    }
+    if (next.driver === "webdav" && !next.webdav) {
+      throw new SlateError("WebDAV configuration required", 400);
+    }
+    const { config } = resolveAttachmentStore(this.storageEnv, next);
+    const value = JSON.stringify(next);
+    await this.db.insert(settings).values({ key: STORAGE_CONFIG_KEY, value })
+      .onConflictDoUpdate({ target: settings.key, set: { value } });
+    return config;
+  }
+
+  async testStorageConnection(input: TestStorageConfigInput = {}): Promise<{
+    ok: boolean; driver: StorageDriver | null; message: string;
+  }> {
+    const saved = await this.storedStorageConfig();
+    const fields = TestStorageConfigSchema.parse(input);
+    const requested = fields.driver ?? (fields.s3 ? "s3" : fields.webdav ? "webdav" : undefined);
+    const candidate = mergeStorageConfig(saved, { ...fields, driver: requested });
+    const { store } = resolveAttachmentStore(this.storageEnv, candidate);
+    if (!store || (requested && requested !== "auto" && requested !== store.driver)) {
+      return { ok: false, driver: null, message: "Attachment storage is not configured" };
+    }
+    try {
+      await store.checkConnection();
+      return { ok: true, driver: store.driver, message: "Storage connection successful" };
+    } catch {
+      return { ok: false, driver: store.driver, message: "Storage connection failed" };
+    }
+  }
+
+  private async deleteStoredObjects(rows: TaskAttachmentRow[]): Promise<void> {
+    if (!rows.length) return;
+    const config = await this.storedStorageConfig().catch(() => null);
+    if (!config) return;
+    for (const row of rows) {
+      try {
+        const store = resolveStoreForDriver(row.storageDriver, this.storageEnv, config);
+        await store?.delete(row.storageKey);
+      } catch {
+        // Metadata removal has committed. Continue cleanup on other drivers.
+      }
+    }
+  }
+
+  async listTaskAttachments(code: string): Promise<TaskAttachment[]> {
+    const task = await this.findTaskIdentityByCode(code);
+    if (!task) throw new SlateError(`Task '${code}' not found`, 404);
+    const rows = await this.loadAttachmentsByCode([task.code]);
+    return rows.get(task.code) ?? [];
+  }
+
+  async uploadTaskAttachment(
+    code: string,
+    params: { data: Uint8Array; filename?: string; note?: string },
+  ): Promise<{ attachment: TaskAttachment; note: TaskNote | null; taskUpdatedAt: string }> {
+    const task = await this.findTaskIdentityByCode(code);
+    if (!task) throw new SlateError(`Task '${code}' not found`, 404);
+    const { store } = resolveAttachmentStore(this.storageEnv, await this.storedStorageConfig());
+    if (!store) throw new SlateError("Attachment storage is not configured", 503);
+    const { data } = params;
+    if (!data.byteLength) throw new SlateError("Attachment is empty", 400);
+    if (data.byteLength > MAX_ATTACHMENT_BYTES) {
+      throw new SlateError("Attachment exceeds the size limit", 413);
+    }
+    const detected = detectImageFormat(data);
+    if (!detected) {
+      throw new SlateError("Unsupported image format. Allowed: PNG, JPEG, WebP, GIF", 400);
+    }
+    const filename = sanitizeFilename(params.filename, detected.ext);
+    const id = crypto.randomUUID();
+    const storageKey = generateStorageKey(detected.ext);
+    const url = `/api/attachments/${id}`;
+    const text = params.note?.trim();
+    const note = text ? {
+      id: crypto.randomUUID(),
+      taskCode: task.code,
+      content: text.includes(url) ? text : `${text}\n\n![${filename}](${url})`,
+    } : null;
+
+    await store.put(storageKey, data, detected.contentType);
+    const statements: SqlStatement[] = [
+      touchAttachmentTask(task.code),
+      {
+        // A missing or replaced task yields NULL and aborts the entire batch.
+        sql: `INSERT INTO task_attachments
+                (id, task_code, filename, content_type, size_bytes, storage_key, storage_driver, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, (SELECT updated_at FROM tasks WHERE id = ? AND code = ?))`,
+        args: [
+          id, task.code, filename, detected.contentType, data.byteLength,
+          storageKey, store.driver, task.id, task.code,
+        ],
+      },
+    ];
+    if (note) {
+      statements.push({
+        sql: `INSERT INTO task_notes (id, task_code, content, created_at)
+              VALUES (?, ?, ?, (SELECT created_at FROM task_attachments WHERE id = ?))`,
+        args: [note.id, task.code, note.content, id],
+      });
+    }
+
+    try {
+      await this.executor.batch(statements);
+    } catch (err) {
+      await store.delete(storageKey).catch(() => {});
+      throw err;
+    }
+    const row = await this.attachmentRow(id);
+    if (!row) throw new SlateError("Attachment not found", 404);
+    return {
+      attachment: publicAttachment(row),
+      note: note && { ...note, createdAt: row.createdAt },
+      taskUpdatedAt: row.createdAt,
+    };
+  }
+
+  private async attachmentRow(id: string): Promise<TaskAttachmentRow | undefined> {
+    const [row] = await this.db.select().from(taskAttachments)
+      .where(eq(taskAttachments.id, id)).limit(1);
+    return row;
+  }
+
+  async getAttachmentContent(id: string): Promise<{
+    attachment: TaskAttachment; body: AttachmentBody;
+  } | null> {
+    const row = await this.attachmentRow(id);
+    if (!row) return null;
+    const config = await this.storedStorageConfig();
+    const store = resolveStoreForDriver(row.storageDriver, this.storageEnv, config);
+    if (!store) throw new SlateError("Attachment storage is not configured", 503);
+    const body = await store.get(row.storageKey);
+    return body && { attachment: publicAttachment(row), body };
+  }
+
+  async deleteAttachment(id: string): Promise<void> {
+    const row = await this.attachmentRow(id);
+    if (!row) throw new SlateError("Attachment not found", 404);
+    await this.executor.batch([
+      { sql: "DELETE FROM task_attachments WHERE id = ?", args: [id] },
+      touchAttachmentTask(row.taskCode),
+    ]);
+    await this.deleteStoredObjects([row]);
+  }
 
   async getSettings(): Promise<AppSettings> {
     const rows = await this.db
@@ -356,7 +555,13 @@ export class SlateService {
       }
     }
 
+    const attachments = await this.db.select().from(taskAttachments)
+      .where(inArray(taskAttachments.taskCode, codeBindings(projectTasks.map((t) => t.code))));
     for (const item of projectTasks) {
+      statements.push({
+        sql: "DELETE FROM task_attachments WHERE task_code = ?",
+        args: [item.code],
+      });
       statements.push({
         sql: "DELETE FROM task_notes WHERE task_code = ?",
         args: [item.code],
@@ -371,6 +576,7 @@ export class SlateService {
       args: [id],
     });
     await this.executor.batch(statements);
+    await this.deleteStoredObjects(attachments);
   }
 
   private async findTaskRowByCode(code: string): Promise<TaskRow | null> {
@@ -446,6 +652,33 @@ export class SlateService {
       byCode.set(row.taskCode, notes);
     }
     return byCode;
+  }
+
+  private async loadAttachmentsByCode(codes: string[]): Promise<Map<string, TaskAttachment[]>> {
+    const rows = await this.db.select().from(taskAttachments)
+      .where(inArray(taskAttachments.taskCode, codeBindings(codes)))
+      .orderBy(asc(taskAttachments.createdAt));
+    const byCode = new Map<string, TaskAttachment[]>();
+    for (const row of rows) {
+      const group = byCode.get(row.taskCode) ?? [];
+      group.push(publicAttachment(row));
+      byCode.set(row.taskCode, group);
+    }
+    return byCode;
+  }
+
+  private taskDetails(
+    task: Task,
+    notes: TaskNote[] = [],
+    attachments: TaskAttachment[] = [],
+  ): TaskBatchItem {
+    const result = { task, notes, attachments };
+    // Preserve the serialized shape for legacy embedders without a storage runtime.
+    // Both server entrypoints supply a runtime, even when storage is disabled.
+    if (!this.storageEnv && !attachments.length) {
+      Object.defineProperty(result, "attachments", { enumerable: false });
+    }
+    return result;
   }
 
   private async loadAllHydratedTasks(): Promise<Task[]> {
@@ -537,18 +770,19 @@ export class SlateService {
 
     const byCode = new Map(rows.map((row) => [row.code.toUpperCase(), row]));
     const allDeps = rows.flatMap((row) => safeJsonParse<string[]>(row.dependsOnJson, []));
-    const [notes, stateByCode] = await Promise.all([
-      this.loadNotesByCode(rows.map((row) => row.code)),
+    const foundCodes = rows.map((row) => row.code);
+    const [notes, attachments, stateByCode] = await Promise.all([
+      this.loadNotesByCode(foundCodes),
+      this.loadAttachmentsByCode(foundCodes),
       this.loadDepStateMap(allDeps),
     ]);
     const result: TaskBatchResult = { items: [], notFound: [] };
     for (const [key, code] of requested) {
       const row = byCode.get(key);
       if (row) {
-        result.items.push({
-          task: hydrateTask(row, stateByCode),
-          notes: notes.get(row.code) ?? [],
-        });
+        result.items.push(this.taskDetails(
+          hydrateTask(row, stateByCode), notes.get(row.code), attachments.get(row.code),
+        ));
       } else {
         result.notFound.push(code);
       }
@@ -563,17 +797,15 @@ export class SlateService {
     }
 
     const dependsOn = dedupeStrings(safeJsonParse<string[]>(target.dependsOnJson, []));
-    const [notes, stateByCode] = await Promise.all([
+    const [notes, attachments, stateByCode] = await Promise.all([
       this.loadNotesByCode([target.code]),
+      this.loadAttachmentsByCode([target.code]),
       this.loadDepStateMap(dependsOn),
     ]);
 
     const task = hydrateTask(target, stateByCode);
 
-    return {
-      task,
-      notes: notes.get(target.code) ?? [],
-    };
+    return this.taskDetails(task, notes.get(target.code), attachments.get(target.code));
   }
 
   async createTask(input: CreateTaskInput): Promise<Task> {
@@ -843,50 +1075,39 @@ export class SlateService {
       throw new SlateError("Only archived tasks can be permanently deleted", 409);
     }
 
-    const deleted = await this.db
-      .delete(tasks)
-      .where(and(eq(tasks.id, target.id), isNotNull(tasks.archivedAt)))
-      .returning({ id: tasks.id });
-    if (deleted.length === 0) {
-      const stillExists = await this.db
-        .select({ id: tasks.id })
-        .from(tasks)
-        .where(eq(tasks.id, target.id))
-        .limit(1);
-      if (stillExists.length === 0) {
-        throw new SlateError(`Task '${code}' not found`, 404);
-      }
-      throw new SlateError("Only archived tasks can be permanently deleted", 409);
-    }
-
+    const attachments = await this.db.select().from(taskAttachments)
+      .where(eq(taskAttachments.taskCode, target.code));
     const normalized = target.code.trim().toUpperCase();
     const remainingRows = await this.db
-      .select({
-        id: tasks.id,
-        dependsOnJson: tasks.dependsOnJson,
-      })
-      .from(tasks);
+      .select({ id: tasks.id, dependsOnJson: tasks.dependsOnJson })
+      .from(tasks)
+      .where(ne(tasks.id, target.id));
 
+    // Guard every write against an unarchive between the initial read and batch.
+    const archived = "SELECT code FROM tasks WHERE id = ? AND code = ? AND archived_at IS NOT NULL";
+    const args = [target.id, target.code];
     const now = new Date().toISOString();
     const statements: SqlStatement[] = [];
-
     for (const row of remainingRows) {
       const deps = safeJsonParse<string[]>(row.dependsOnJson, []);
       const nextDeps = deps.filter((dep) => dep.trim().toUpperCase() !== normalized);
       if (nextDeps.length !== deps.length) {
-        const cleanedJson = JSON.stringify(dedupeStrings(nextDeps));
         statements.push({
-          sql: "UPDATE tasks SET depends_on_json = ?, updated_at = ? WHERE id = ?",
-          args: [cleanedJson, now, row.id],
+          sql: `UPDATE tasks SET depends_on_json = ?, updated_at = ? WHERE id = ? AND EXISTS (${archived})`,
+          args: [JSON.stringify(dedupeStrings(nextDeps)), now, row.id, ...args],
         });
       }
     }
-
-    statements.push({
-      sql: "DELETE FROM task_notes WHERE task_code = ?",
-      args: [target.code],
-    });
+    statements.push(
+      { sql: `DELETE FROM task_notes WHERE task_code = (${archived})`, args },
+      { sql: `DELETE FROM task_attachments WHERE task_code = (${archived})`, args },
+      { sql: "DELETE FROM tasks WHERE id = ? AND code = ? AND archived_at IS NOT NULL", args },
+    );
     await this.executor.batch(statements);
+    const [remaining] = await this.db.select({ id: tasks.id }).from(tasks)
+      .where(eq(tasks.id, target.id)).limit(1);
+    if (remaining) throw new SlateError("Only archived tasks can be permanently deleted", 409);
+    await this.deleteStoredObjects(attachments);
   }
 
   async addNote(code: string, content: string): Promise<TaskNote> {
@@ -943,7 +1164,7 @@ export class SlateService {
 
   async getWorkspaceProbe(): Promise<WorkspaceProbe> {
     await this.runAutoArchive();
-    const [taskStatsRows, projectStatsRows, noteStatsRows] = await Promise.all([
+    const [taskStatsRows, projectStatsRows, noteStatsRows, attachmentStatsRows] = await Promise.all([
       this.db
         .select({
           totalTasks: sql<number>`COUNT(*)`,
@@ -970,6 +1191,12 @@ export class SlateService {
           maxNoteCreatedAt: sql<string>`COALESCE(MAX(${taskNotes.createdAt}), '')`,
         })
         .from(taskNotes),
+      this.db
+        .select({
+          count: sql<number>`COUNT(*)`,
+          maxCreatedAt: sql<string>`COALESCE(MAX(${taskAttachments.createdAt}), '')`,
+        })
+        .from(taskAttachments),
     ]);
 
     const tRow = taskStatsRows[0];
@@ -1008,6 +1235,8 @@ export class SlateService {
       totalNextSeq,
       noteCount,
       maxNoteCreatedAt,
+      attachmentStatsRows[0]?.count ?? 0,
+      attachmentStatsRows[0]?.maxCreatedAt ?? "",
     ].join("|");
 
     return {
@@ -1056,11 +1285,12 @@ export class SlateService {
   }
 
   async exportSnapshot(): Promise<ExportSnapshot> {
-    const [projectRows, taskRows, noteRows, viewRows, currentSettings] =
+    const [projectRows, taskRows, noteRows, attachmentRows, viewRows, currentSettings] =
       await Promise.all([
         this.db.select().from(projects).orderBy(asc(projects.createdAt)),
         this.db.select().from(tasks).orderBy(asc(tasks.createdAt)),
         this.db.select().from(taskNotes).orderBy(asc(taskNotes.createdAt)),
+        this.db.select().from(taskAttachments).orderBy(asc(taskAttachments.createdAt)),
         this.db.select().from(savedViews).orderBy(desc(savedViews.createdAt)),
         this.getSettings(),
       ]);
@@ -1089,6 +1319,7 @@ export class SlateService {
       ),
       tasks: taskRows.map((row) => hydrateTask(row, stateByCode)).sort(compareTasks),
       notes: noteRows.map(hydrateNote),
+      attachments: attachmentRows,
       views: viewRows.map(hydrateView).reverse(),
       settings: currentSettings,
     };
@@ -1096,7 +1327,11 @@ export class SlateService {
 
   async importSnapshot(
     input: ImportSnapshotInput,
-  ): Promise<{ projects: number; tasks: number; notes: number; views: number }> {
+  ): Promise<{ projects: number; tasks: number; notes: number; views: number; attachments: number }> {
+    const attachments = input.attachments ?? [];
+    if (attachments.length > MAX_IMPORT_ATTACHMENTS) {
+      throw new SlateError(`Cannot import more than ${MAX_IMPORT_ATTACHMENTS} attachments`, 400);
+    }
     if (input.projects.length > MAX_IMPORT_PROJECTS) {
       throw new SlateError(
         `Cannot import more than ${MAX_IMPORT_PROJECTS} projects`,
@@ -1249,6 +1484,34 @@ export class SlateService {
       }
     }
 
+    const seenAttachmentIds = new Set<string>();
+    const attachmentIdsByKey = new Map<string, string>();
+    for (const a of attachments) {
+      assertValidStorageKey(a.storageKey);
+      if (!validTaskCodes.has(a.taskCode.trim().toUpperCase())) {
+        throw new SlateError(`Attachment references unknown taskCode '${a.taskCode}'`, 400);
+      }
+      if (seenAttachmentIds.has(a.id)) {
+        throw new SlateError("Duplicate attachment id in snapshot", 400);
+      }
+      if (attachmentIdsByKey.has(a.storageKey)) {
+        throw new SlateError("Duplicate attachment storage key in snapshot", 400);
+      }
+      seenAttachmentIds.add(a.id);
+      attachmentIdsByKey.set(a.storageKey, a.id);
+    }
+    if (mode === "merge" && attachments.length) {
+      const existing = await this.db
+        .select({ id: taskAttachments.id, storageKey: taskAttachments.storageKey })
+        .from(taskAttachments)
+        .where(inArray(taskAttachments.storageKey, codeBindings([...attachmentIdsByKey.keys()])));
+      for (const row of existing) {
+        if (attachmentIdsByKey.get(row.storageKey) !== row.id) {
+          throw new SlateError("Attachment storage key already in use", 409);
+        }
+      }
+    }
+
     const seenViewIds = new Set<string>();
     for (const v of input.views) {
       const viewId = v.id?.trim();
@@ -1284,6 +1547,7 @@ export class SlateService {
 
     if (mode === "replace") {
       statements.push(
+        { sql: "DELETE FROM task_attachments" },
         { sql: "DELETE FROM task_notes" },
         { sql: "DELETE FROM tasks" },
         { sql: "DELETE FROM saved_views" },
@@ -1383,6 +1647,26 @@ export class SlateService {
       });
     }
 
+    for (const a of attachments) {
+      statements.push({
+        sql: `INSERT INTO task_attachments
+                (id, task_code, filename, content_type, size_bytes, storage_key, storage_driver, created_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                task_code = excluded.task_code,
+                filename = excluded.filename,
+                content_type = excluded.content_type,
+                size_bytes = excluded.size_bytes,
+                storage_key = excluded.storage_key,
+                storage_driver = excluded.storage_driver,
+                created_at = excluded.created_at`,
+        args: [
+          a.id, a.taskCode.trim().toUpperCase(), sanitizeFilename(a.filename, a.storageKey.split(".")[1]),
+          a.contentType, a.sizeBytes, a.storageKey, a.storageDriver, a.createdAt ?? now,
+        ],
+      });
+    }
+
     for (const v of input.views) {
       statements.push({
         sql: `INSERT INTO saved_views (id, name, icon, filters_json, layout, created_at)
@@ -1443,6 +1727,7 @@ export class SlateService {
       projects: input.projects.length,
       tasks: input.tasks.length,
       notes: input.notes.length,
+      attachments: attachments.length,
       views: input.views.length,
     };
   }

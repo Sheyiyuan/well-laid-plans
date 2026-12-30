@@ -8,6 +8,8 @@
     "not_found_handling": "single-page-application",
     "binding": "ASSETS"
   },
+  // Optional R2 attachment storage. Create the bucket before enabling this binding.
+  // "r2_buckets": [{ "binding": "ATTACHMENTS", "bucket_name": "well-laid-plans-attachments" }],
   "d1_databases": [
     {
       "binding": "DB",

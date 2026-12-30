@@ -13,6 +13,7 @@ import {
 } from "./core/auth.js";
 import { parseCsvParam } from "./core/logic.js";
 import { SlateError, SlateService } from "./core/service.js";
+import { decodeAttachmentBase64, sanitizeFilename, type StorageRuntimeEnv } from "./core/storage.js";
 import {
   BUCKETS,
   BatchGetTasksSchema,
@@ -21,17 +22,20 @@ import {
   CreateTaskSchema,
   CreateViewSchema,
   ImportSnapshotSchema,
+  MAX_ATTACHMENT_BYTES,
   MAX_BATCH_TASK_CODES,
   PRIORITIES,
   QUADRANTS,
   TASK_TYPES,
   URGENCIES,
+  TestStorageConfigSchema,
   UpdateSettingsSchema,
+  UpdateStorageConfigSchema,
   UpdateTaskSchema,
   type ArchivedMode,
   type TaskFilter,
 } from "./core/types.js";
-import { handleMcpPost } from "./mcp.js";
+import { handleMcpPost, MCP_BODY_LIMIT_BYTES } from "./mcp.js";
 
 export interface RuntimeContext {
   db: SlateDb;
@@ -43,6 +47,7 @@ export interface RuntimeContext {
   trustProxy?: boolean;
   pbkdf2Iterations?: number;
   passwordPepper?: string;
+  storageEnv?: StorageRuntimeEnv;
   runtime: "cloudflare-workers" | "node";
 }
 
@@ -66,6 +71,7 @@ export type RuntimeResolver<E extends object> = (
 ) => RuntimeContext;
 
 const DEFAULT_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
+const ATTACHMENT_BODY_LIMIT_BYTES = 12 * 1024 * 1024;
 const IMPORT_BODY_LIMIT_BYTES = 16 * 1024 * 1024;
 const MAX_TASK_LIST_LIMIT = 500;
 const MUTATION_METHODS = new Set(["POST", "PATCH", "PUT", "DELETE"]);
@@ -319,8 +325,12 @@ function createStrictCors<E extends object>(
   };
 }
 
-async function readJsonBody(c: Context): Promise<unknown> {
+async function readJsonBody(c: Context, allowEmpty = false): Promise<unknown> {
   try {
+    if (allowEmpty) {
+      const raw = await c.req.text();
+      return raw.trim() ? JSON.parse(raw) : {};
+    }
     return await c.req.json();
   } catch {
     throw new SlateError("Invalid JSON body", 400);
@@ -355,9 +365,54 @@ function resolveRequestOrigins(c: Context, trustProxy: boolean): Set<string> {
   return origins;
 }
 
-function isJsonContentType(contentType: string): boolean {
-  const mediaType = contentType.split(";")[0]?.trim().toLowerCase() ?? "";
-  return mediaType === "application/json" || mediaType.endsWith("+json");
+function mediaType(c: Context): string {
+  return (c.req.header("Content-Type") ?? "").split(";")[0].trim().toLowerCase();
+}
+
+function isAttachmentUpload(c: Context): boolean {
+  return c.req.method === "POST" && /^\/api\/tasks\/[^/]+\/attachments$/.test(c.req.path);
+}
+
+const UploadFields = z.object({
+  filename: z.string().optional(),
+  note: z.string().optional(),
+});
+const JsonAttachment = UploadFields.extend({ contentBase64: z.string() });
+
+async function readAttachment(c: Context) {
+  if (mediaType(c) === "application/json") {
+    const { contentBase64, ...fields } = JsonAttachment.parse(await readJsonBody(c));
+    return { ...fields, data: decodeAttachmentBase64(contentBase64) };
+  }
+  if (mediaType(c) !== "multipart/form-data") {
+    throw new SlateError("Expected multipart/form-data or application/json", 415);
+  }
+  let form: FormData;
+  try {
+    form = await c.req.formData();
+  } catch {
+    throw new SlateError("Invalid multipart body", 400);
+  }
+  const file = form.get("file");
+  if (!file || typeof file === "string") {
+    throw new SlateError("Image file required", 400);
+  }
+  if (file.size > MAX_ATTACHMENT_BYTES) throw new SlateError("Attachment exceeds the size limit", 413);
+  const fields = UploadFields.parse({
+    filename: form.get("filename") ?? file.name,
+    note: form.get("note") ?? undefined,
+  });
+  return { ...fields, data: new Uint8Array(await file.arrayBuffer()) };
+}
+
+function attachmentDisposition(filename: string, download: boolean): string {
+  const name = sanitizeFilename(filename, "png");
+  const ascii = name.replace(/[^\x20-\x7e]/g, "_");
+  const disposition = `${download ? "attachment" : "inline"}; filename="${ascii}"`;
+  if (ascii === name) return disposition;
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) =>
+    "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  return `${disposition}; filename*=UTF-8''${encoded}`;
 }
 
 function enforceSessionCsrf<E extends object>(
@@ -392,14 +447,19 @@ function enforceSessionCsrf<E extends object>(
     throw new SlateError("Cross-site request blocked", 403);
   }
 
-  const contentType = c.req.header("Content-Type")?.trim() ?? "";
+  const contentType = mediaType(c);
   const contentLengthRaw = c.req.header("Content-Length")?.trim() ?? "";
   const contentLength = contentLengthRaw ? Number.parseInt(contentLengthRaw, 10) : 0;
   const hasTransferEncoding = Boolean(c.req.header("Transfer-Encoding")?.trim());
   const hasBody =
     (Number.isFinite(contentLength) && contentLength > 0) || hasTransferEncoding;
 
-  if ((hasBody || contentType.length > 0) && !isJsonContentType(contentType)) {
+  const multipartUpload = isAttachmentUpload(c) && contentType === "multipart/form-data";
+  if (
+    (hasBody || c.req.raw.body || c.req.header("Content-Type")) &&
+    contentType !== "application/json" &&
+    !multipartUpload
+  ) {
     throw new SlateError(
       "Content-Type must be application/json for session mutations",
       415,
@@ -412,6 +472,7 @@ function isSensitiveNoStorePath(pathname: string): boolean {
     pathname.startsWith("/api/auth/") ||
     pathname === "/api/keys" ||
     pathname.startsWith("/api/keys/") ||
+    pathname === "/api/storage/config" ||
     pathname === "/api/export"
   );
 }
@@ -460,23 +521,20 @@ export function createApp<E extends object = Record<string, unknown>>(
     }),
   );
 
-  const apiBodyLimit = bodyLimit({
-    maxSize: DEFAULT_BODY_LIMIT_BYTES,
+  const limitBody = (maxSize: number) => bodyLimit({
+    maxSize,
     onError: (c) => c.json({ error: "Request body too large" }, 413),
   });
-  const importBodyLimit = bodyLimit({
-    maxSize: IMPORT_BODY_LIMIT_BYTES,
-    onError: (c) => c.json({ error: "Request body too large" }, 413),
-  });
+  const apiBodyLimit = limitBody(DEFAULT_BODY_LIMIT_BYTES);
+  const attachmentBodyLimit = limitBody(ATTACHMENT_BODY_LIMIT_BYTES);
+  const importBodyLimit = limitBody(IMPORT_BODY_LIMIT_BYTES);
 
-  app.use("/api/import", importBodyLimit);
   app.use("/api/*", async (c, next) => {
-    if (c.req.path === "/api/import") {
-      return next();
-    }
+    if (c.req.path === "/api/import") return importBodyLimit(c, next);
+    if (isAttachmentUpload(c)) return attachmentBodyLimit(c, next);
     return apiBodyLimit(c, next);
   });
-  app.use("/mcp", apiBodyLimit);
+  app.use("/mcp", limitBody(MCP_BODY_LIMIT_BYTES));
 
   app.onError((err, c) => {
     applySecurityHeaders(c);
@@ -505,7 +563,7 @@ export function createApp<E extends object = Record<string, unknown>>(
 
   const getService = (c: Context<AppEnv<E>>) => {
     const rt = resolveRuntime(c);
-    return new SlateService(rt.db, rt.executor);
+    return new SlateService(rt.db, rt.executor, rt.storageEnv);
   };
 
   const getAuthService = (c: Context<AppEnv<E>>) => {
@@ -810,6 +868,59 @@ export function createApp<E extends object = Record<string, unknown>>(
   app.delete("/api/tasks/:code", async (c) => {
     requireSession(c);
     await getService(c).deleteTask(c.req.param("code"));
+    return c.json({ ok: true });
+  });
+
+  // Attachment storage
+  app.get("/api/storage/status", async (c) => c.json(await getService(c).getStorageStatus()));
+
+  app.get("/api/storage/config", async (c) => {
+    requireSession(c);
+    return c.json({ config: await getService(c).getStorageConfig() });
+  });
+
+  app.patch("/api/storage/config", async (c) => {
+    requireSession(c);
+    const body = UpdateStorageConfigSchema.parse(await readJsonBody(c));
+    return c.json({ config: await getService(c).updateStorageConfig(body) });
+  });
+
+  app.post("/api/storage/test", async (c) => {
+    requireSession(c);
+    const body = TestStorageConfigSchema.parse(await readJsonBody(c, true));
+    return c.json(await getService(c).testStorageConnection(body));
+  });
+
+  app.get("/api/tasks/:code/attachments", async (c) => {
+    const attachments = await getService(c).listTaskAttachments(c.req.param("code"));
+    return c.json({ attachments });
+  });
+
+  app.post("/api/tasks/:code/attachments", async (c) => {
+    const data = await readAttachment(c);
+    const result = await getService(c).uploadTaskAttachment(c.req.param("code"), data);
+    c.header("ETag", formatTaskEtag(result.taskUpdatedAt));
+    return c.json(result, 201);
+  });
+
+  app.get("/api/attachments/:id", async (c) => {
+    const result = await getService(c).getAttachmentContent(c.req.param("id"));
+    if (!result) throw new SlateError("Attachment not found", 404);
+    const { attachment, body } = result;
+    return new Response(body as BodyInit, {
+      headers: {
+        "Content-Type": attachment.contentType,
+        "Content-Disposition": attachmentDisposition(attachment.filename, c.req.query("download") === "1"),
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+      },
+    });
+  });
+
+  app.delete("/api/attachments/:id", async (c) => {
+    requireSession(c);
+    await getService(c).deleteAttachment(c.req.param("id"));
     return c.json({ ok: true });
   });
 

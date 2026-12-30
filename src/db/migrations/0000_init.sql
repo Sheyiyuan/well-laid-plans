@@ -44,6 +44,19 @@ CREATE TABLE IF NOT EXISTS task_notes (
 
 CREATE INDEX IF NOT EXISTS idx_task_notes_task_code ON task_notes(task_code);
 
+CREATE TABLE IF NOT EXISTS task_attachments (
+  id TEXT PRIMARY KEY NOT NULL,
+  task_code TEXT NOT NULL,
+  filename TEXT NOT NULL,
+  content_type TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  storage_key TEXT NOT NULL UNIQUE,
+  storage_driver TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_attachments_task_code ON task_attachments(task_code);
+
 CREATE TABLE IF NOT EXISTS saved_views (
   id TEXT PRIMARY KEY NOT NULL,
   name TEXT NOT NULL,

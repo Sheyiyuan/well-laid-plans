@@ -1,5 +1,23 @@
 import { z } from "zod";
 
+export class SlateError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    message: string,
+    status: number,
+    opts?: { code?: string; details?: Record<string, unknown> },
+  ) {
+    super(message);
+    this.name = "SlateError";
+    this.status = status;
+    this.code = opts?.code;
+    this.details = opts?.details;
+  }
+}
+
 export const BUCKETS = [
   "in_progress",
   "ready",
@@ -116,11 +134,118 @@ export interface TaskNote {
   createdAt: string;
 }
 
+export const STORAGE_DRIVERS = ["r2", "s3", "webdav", "local"] as const;
+export type StorageDriver = (typeof STORAGE_DRIVERS)[number];
+export const STORAGE_DRIVER_MODES = ["auto", ...STORAGE_DRIVERS] as const;
+export type StorageDriverMode = (typeof STORAGE_DRIVER_MODES)[number];
+
+export const ALLOWED_ATTACHMENT_MIME_TYPES = [
+  "image/png", "image/jpeg", "image/webp", "image/gif",
+] as const;
+export type AttachmentMimeType = (typeof ALLOWED_ATTACHMENT_MIME_TYPES)[number];
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_IMPORT_ATTACHMENTS = 20_000;
+export const STORAGE_KEY_REGEX = /^\d{4}\/\d{2}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpg|webp|gif)$/;
+
+export interface TaskAttachment {
+  id: string;
+  taskCode: string;
+  filename: string;
+  contentType: AttachmentMimeType;
+  sizeBytes: number;
+  storageDriver: StorageDriver;
+  url: string;
+  createdAt: string;
+}
+
+export interface ExportAttachment extends Omit<TaskAttachment, "url"> {
+  storageKey: string;
+}
+
+export const SafePathPrefixSchema = z.string()
+  .refine((s) => !/(\.\.|\/\/|[\\?#\x00-\x1f\x7f-\x9f])/.test(s), "Invalid storage path")
+  .transform((s) => s.trim().replace(/^\/|\/$/g, ""))
+  .refine((s) => !s.split("/").includes("."), "Invalid storage path");
+
+const StorageUrlSchema = z.string().trim().url().refine((s) => {
+  try {
+    const url = new URL(s);
+    return (url.protocol === "http:" || url.protocol === "https:") &&
+      !url.username && !url.password && !url.search && !url.hash;
+  } catch {
+    return false;
+  }
+}, "Use an HTTP or HTTPS URL without credentials, query or fragment");
+
+export const S3ConfigInputSchema = z.object({
+  endpoint: StorageUrlSchema,
+  region: z.string().trim().min(1).default("auto"),
+  bucket: z.string().trim().min(1).max(128).refine(
+    (s) => !/[\\/?#\x00-\x1f]/.test(s) && s !== "." && s !== "..",
+    "Invalid bucket name",
+  ),
+  accessKeyId: z.string().trim().min(1).max(256),
+  secretAccessKey: z.string().optional(),
+  clearSecret: z.boolean().optional(),
+  prefix: SafePathPrefixSchema.optional(),
+  forcePathStyle: z.boolean().default(true),
+});
+
+export type S3ConfigInput = z.input<typeof S3ConfigInputSchema>;
+
+export const WebDavConfigInputSchema = z.object({
+  url: StorageUrlSchema,
+  username: z.string().optional(),
+  password: z.string().optional(),
+  clearPassword: z.boolean().optional(),
+  basePath: SafePathPrefixSchema.optional(),
+});
+
+export const UpdateStorageConfigSchema = z.object({
+  driver: z.enum(STORAGE_DRIVER_MODES),
+  s3: S3ConfigInputSchema.nullable().optional(),
+  webdav: WebDavConfigInputSchema.nullable().optional(),
+});
+export type UpdateStorageConfigInput = z.infer<typeof UpdateStorageConfigSchema>;
+export const TestStorageConfigSchema = UpdateStorageConfigSchema.partial();
+export type TestStorageConfigInput = z.infer<typeof TestStorageConfigSchema>;
+
+export interface SanitizedStorageConfig {
+  driver: StorageDriverMode;
+  effectiveDriver: StorageDriver | null;
+  enabled: boolean;
+  managedByEnv: boolean;
+  availableBuiltins: StorageDriver[];
+  maxBytes: number;
+  s3: {
+    endpoint: string;
+    region: string;
+    bucket: string;
+    accessKeyId: string;
+    hasSecretAccessKey: boolean;
+    prefix: string;
+    forcePathStyle: boolean;
+  } | null;
+  webdav: {
+    url: string;
+    username: string;
+    hasPassword: boolean;
+    basePath: string;
+  } | null;
+}
+
+export interface StorageStatus {
+  enabled: boolean;
+  driver: StorageDriver | null;
+  maxBytes: number;
+}
+
 export type TaskWithNotes = Task & { notes: TaskNote[] };
 
 export interface TaskBatchItem {
   task: Task;
   notes: TaskNote[];
+  attachments: TaskAttachment[];
 }
 
 export interface TaskBatchResult {
@@ -325,6 +450,7 @@ export interface ExportSnapshot {
   projects: Project[];
   tasks: Task[];
   notes: TaskNote[];
+  attachments?: ExportAttachment[];
   views: SavedView[];
   settings: AppSettings;
 }
@@ -396,6 +522,16 @@ export const ImportSnapshotSchema = z.object({
     )
     .max(MAX_IMPORT_NOTES, `Cannot import more than ${MAX_IMPORT_NOTES} notes`)
     .default([]),
+  attachments: z.array(z.object({
+    id: z.string().trim().min(1),
+    taskCode: z.string().trim().min(1),
+    filename: z.string().min(1),
+    contentType: z.enum(ALLOWED_ATTACHMENT_MIME_TYPES),
+    sizeBytes: z.number().int().nonnegative(),
+    storageKey: z.string().regex(STORAGE_KEY_REGEX, "Invalid attachment storage key"),
+    storageDriver: z.enum(STORAGE_DRIVERS),
+    createdAt: z.string().optional(),
+  })).max(MAX_IMPORT_ATTACHMENTS).default([]),
   views: z
     .array(
       z.object({

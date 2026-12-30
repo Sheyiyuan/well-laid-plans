@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { decodeAttachmentBase64 } from "./core/storage.js";
 import { toTaskSummary } from "./core/logic.js";
 import { SlateError, type SlateService } from "./core/service.js";
 import {
@@ -153,7 +154,17 @@ const MoveTaskArgs = IncrementalTaskSchema.extend({
   expectedUpdatedAt: TaskEditSchema.shape.expectedUpdatedAt,
 });
 
+const MAX_MCP_IMAGE_BYTES = 1.5 * 1024 * 1024;
+const MAX_MCP_IMAGE_BASE64 = MAX_MCP_IMAGE_BYTES * 4 / 3;
+// A full-size image consumes the entire normal request limit before JSON framing.
+const MCP_IMAGE_FRAMING_BYTES = 16 * 1024;
+export const MCP_BODY_LIMIT_BYTES = MAX_MCP_IMAGE_BASE64 + MCP_IMAGE_FRAMING_BYTES;
+
 const AppendNoteArgs = z.object({
+  image: z.object({
+    filename: z.string().optional(),
+    contentBase64: z.string().min(1),
+  }).optional(),
   code: z.string().trim().min(1),
   content: z.string().trim().min(1),
 });
@@ -179,7 +190,7 @@ const DEPENDS_DOC =
 
 const SERVER_INSTRUCTIONS = [
   "Well-Laid Plans (计划妥当) is a personal requirement and roadmap board.",
-  "Call list_projects first to learn project IDs (or create_project to add one), then get_digest for a quick overview. Use query_tasks for filtered pages or get_task for full details and notes by code or list of codes.",
+  "Call list_projects first to learn project IDs (or create_project to add one), then get_digest for a quick overview. Use query_tasks for filtered pages or get_task for full details, notes and attachments by code or list of codes.",
   "Quadrants: Q1 important+urgent, Q2 important+not urgent, Q3 not important+urgent, Q4 neither.",
   BUCKET_DOC,
   "Archive is separate from status: archive_task hides a task from all views; archiving an unfinished task means it was cancelled. Archived tasks are excluded from queries unless archived is set to 'only' or 'include' (or legacy includeArchived is true).",
@@ -391,14 +402,14 @@ const MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: "get_task",
-    description: "Get full details and notes. Supply exactly one of code or codes.",
+    description: "Get full details, notes and attachments. Supply exactly one of code or codes.",
     inputSchema: {
       type: "object",
       properties: {
         code: {
           type: "string",
           minLength: 1,
-          description: "One task code such as APP-001. Returns task and notes or an error if missing.",
+          description: "One task code such as APP-001. Returns task, notes and attachments or an error if missing.",
         },
         codes: {
           oneOf: [
@@ -500,6 +511,16 @@ const MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         code: { type: "string" },
         content: { type: "string" },
+        image: {
+          type: "object",
+          description: "Optional PNG, JPEG, WebP or GIF up to 1.5 MiB decoded. Agents with shell access should prefer wlp task attach to avoid base64 token overhead.",
+          properties: {
+            filename: { type: "string" },
+            contentBase64: { type: "string", minLength: 1, maxLength: MAX_MCP_IMAGE_BASE64 },
+          },
+          required: ["contentBase64"],
+          additionalProperties: false,
+        },
       },
       required: ["code", "content"],
       additionalProperties: false,
@@ -683,6 +704,13 @@ async function callTool(
       }
       case "append_note": {
         const args = AppendNoteArgs.parse(argsObj);
+        if (args.image) {
+          return toolResult(await service.uploadTaskAttachment(args.code, {
+            data: decodeAttachmentBase64(args.image.contentBase64, MAX_MCP_IMAGE_BYTES),
+            filename: args.image.filename,
+            note: args.content,
+          }));
+        }
         const note = await service.addNote(args.code, args.content);
         return toolResult({ note, taskUpdatedAt: note.createdAt });
       }
@@ -842,7 +870,19 @@ export async function handleMcpPost(
 ): Promise<Response> {
   let payload: unknown;
   try {
-    payload = await request.json();
+    const raw = await request.arrayBuffer();
+    payload = JSON.parse(new TextDecoder().decode(raw));
+    if (raw.byteLength > MAX_MCP_IMAGE_BASE64) {
+      const calls = Array.isArray(payload) ? payload : [payload];
+      const imageCall = calls.some((call) => {
+        if (call?.method !== "tools/call" || call.params?.name !== "append_note") return false;
+        const encoded = call.params.arguments?.image?.contentBase64;
+        return typeof encoded === "string" && raw.byteLength - encoded.length <= MCP_IMAGE_FRAMING_BYTES;
+      });
+      if (!imageCall || raw.byteLength > MCP_BODY_LIMIT_BYTES) {
+        return Response.json({ error: "Request body too large" }, { status: 413 });
+      }
+    }
   } catch {
     return Response.json(jsonRpcError(null, -32700, "Parse error"), {
       status: 400,
