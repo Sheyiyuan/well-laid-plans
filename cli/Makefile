@@ -1,6 +1,6 @@
 BINARY     := wlp
 MODULE     := well-laid-plans/cli
-VERSION    ?= 0.2.0
+VERSION    ?= 0.3.0
 COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS    := -s -w \
